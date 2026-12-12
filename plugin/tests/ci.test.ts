@@ -243,8 +243,8 @@ test('remote createPr updates a PR that is already open instead of creating a se
 }));
 
 test('ci config: defaults and schema bounds', () => {
-  assert.deepEqual(resolveConfig(tmp()).ci, { max_rounds: 2, timeout_s: 1800, appear_s: 120, poll_s: 15 });
+  assert.deepEqual(resolveConfig(tmp()).ci, { max_rounds: 2, required_checks: [], timeout_s: 1800, appear_s: 120, poll_s: 15 });
   const base = { gates: {}, deploy: { target: 'local' } };
-  assert.deepEqual(validate({ ...base, ci: { max_rounds: 1, timeout_s: 0, appear_s: 0, poll_s: 0 } }), []);
-  for (const bad of [{ max_rounds: 0 }, { timeout_s: -1 }, { appear_s: -1 }, { poll_s: -1 }, { other: 1 }]) assert.notDeepEqual(validate({ ...base, ci: bad }), [], JSON.stringify(bad));
+  assert.deepEqual(validate({ ...base, ci: { max_rounds: 1, required_checks: ['test'], timeout_s: 0, appear_s: 0, poll_s: 0 } }), []);
+  for (const bad of [{ max_rounds: 0 }, { timeout_s: -1 }, { appear_s: -1 }, { poll_s: -1 }, { required_checks: [''] }, { required_checks: 'test' }, { other: 1 }]) assert.notDeepEqual(validate({ ...base, ci: bad }), [], JSON.stringify(bad));
 });

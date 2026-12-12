@@ -7,7 +7,7 @@ import { scan } from './efficiency.ts';
 
 export interface Lesson { category: string; summary: string; events: string[] }
 export function reflect(cwd: string, run: string) {
-  const evs = load(auditFile(cwd, run)), L: Lesson[] = [];
+  const evs = load(auditFile(cwd, run)), L: Lesson[] = [], ids = new Set(evs.map((e) => e.id)), scored = new Set<string>();
   const add = (category: string, summary: string, e: any) => L.push({ category, summary, events: [e.id] });
   for (const e of evs) {
     if (e.kind === 'sensor' && e.ok === false) add('failure', 'sensor ' + e.name + ' failed: ' + (e.messages?.[0] ?? ''), e);
@@ -17,6 +17,11 @@ export function reflect(cwd: string, run: string) {
     if (e.kind === 'x_finding') add('reviewer_finding', (e.file ?? '') + ':' + (e.line ?? '') + ' ' + (e.summary ?? ''), e);
     if (e.kind === 'gate' && e.source === 'human' && (e.decision === 'reject' || e.decision === 'edit')) add('human_correction', e.gate + ' ' + e.decision + ': ' + (e.feedback ?? ''), e);
     if (e.kind === 'x_escalation' || e.kind === 'x_veto') add('improvement_signal', e.kind === 'x_veto' ? 'judge veto for ' + e.task : 'escalation (' + e.reason + ') for ' + (e.task ?? e.gate), e);
+  }
+  for (const e of evs) { // advisory handoff score: only a valid, cited insufficient result teaches, once per head
+    if (e.kind === 'x_handoff_score' && e.available === true && e.label === 'insufficient' && e.citations?.length && e.citations.every((c: string) => ids.has(c)) && !scored.has(e.head)) {
+      scored.add(e.head); L.push({ category: 'handoff_quality', summary: 'handoff at ' + String(e.head).slice(0, 7) + ' judged insufficient (rubric v1)', events: [e.id, ...e.citations] });
+    }
   }
   for (const f of scan(evs)) L.push({ category: 'efficiency', summary: f.pattern + ': ' + f.detail + ' -> ' + f.fix, events: [] });
   mkdirSync(join(cwd, '.daylight/lessons'), { recursive: true });

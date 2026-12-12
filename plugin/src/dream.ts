@@ -14,7 +14,14 @@ import { agentArgs, overBudget } from './agent.ts';
 const CM = ['CLAUDE_CODE', 'EXPERIMENTAL', 'CODE_MODE'].join('_');
 interface Proposal { path: string; action: 'append' | 'replace'; content?: string; find?: string; replace?: string; evidence?: string[]; expected_effect?: string; revert?: string }
 
-export async function dreamRun(cwd: string, cfg: any, o: { repo: string; targetDir: string; base: string }) {
+export async function dreamRun(cwd: string, cfg: any, o: { repo: string; targetDir: string; base: string; benchmarkReport?: string }) {
+  let evidence = '';
+  if (o.benchmarkReport) { // validate before any paid call: a bad report must not reach a PR
+    const { validateReport, renderMarkdown } = await import('./factory-benchmark.ts');
+    let rep: any; try { rep = JSON.parse(readFileSync(o.benchmarkReport, 'utf8')); } catch (e) { return { msg: 'benchmark report unreadable: ' + (e as Error).message, failed: true }; }
+    const errs = validateReport(rep); if (errs.length) return { msg: 'benchmark report invalid: ' + errs.join('; '), failed: true };
+    evidence = '\n## Benchmark evidence (for the maintainer to review)\n\nBaseline ' + rep.arms[0].name + ' (' + rep.arms[0].reviewReady + '/' + rep.arms[0].scheduled + ' review-ready), candidate ' + rep.arms[1].name + ' (' + rep.arms[1].reviewReady + '/' + rep.arms[1].scheduled + ' review-ready); ' + rep.mode + ' run, comparable: ' + rep.comparable + ', winner: ' + (rep.winner.name ?? 'none') + ' (' + rep.winner.reason + ').\n\n' + renderMarkdown(rep);
+  }
   const ldir = join(cwd, '.daylight/lessons');
   const lessons = existsSync(ldir) ? readdirSync(ldir).map((f) => JSON.parse(readFileSync(join(ldir, f), 'utf8'))) : [];
   if (!lessons.length) return { msg: 'no lessons yet: nothing to consolidate' };
@@ -45,7 +52,7 @@ export async function dreamRun(cwd: string, cfg: any, o: { repo: string; targetD
   git(w, ['add', '-A']); git(w, ['commit', '-q', '-m', 'dream: ' + kept.length + ' harness improvement proposal(s)']);
   git(o.repo, ['worktree', 'remove', '--force', w]);
   const body = '# Dream: proposed harness improvements\n\nProposals are never applied silently; this PR is the gate. Revert with the notes below.\n\n' +
-    kept.map((p) => '## ' + p.path + '\n' + (p.content ?? p.replace ?? '') + '\n\nEvidence: ' + p.evidence!.join(', ') + '\nExpected effect: ' + p.expected_effect + '\nRevert: ' + p.revert + '\n').join('\n');
+    kept.map((p) => '## ' + p.path + '\n' + (p.content ?? p.replace ?? '') + '\n\nEvidence: ' + p.evidence!.join(', ') + '\nExpected effect: ' + p.expected_effect + '\nRevert: ' + p.revert + '\n').join('\n') + evidence;
   mkdirSync(join(cwd, '.daylight'), { recursive: true }); writeFileSync(join(cwd, '.daylight/dream-pr.md'), body);
   const g = spawnSync(process.env.DAYLIGHT_GH || 'gh', ['pr', 'create', '--base', o.base, '--head', branch, '--title', 'Daylight dream: ' + kept.length + ' harness proposal(s)', '--body-file', join(cwd, '.daylight/dream-pr.md')], { cwd: o.repo, encoding: 'utf8' });
   return { msg: g.status === 0 ? 'PR opened: ' + g.stdout.trim() + ' (branch ' + branch + ')' : 'branch ' + branch + ' created; PR body at .daylight/dream-pr.md (gh: ' + g.stderr.trim().slice(0, 120) + ')', branch };

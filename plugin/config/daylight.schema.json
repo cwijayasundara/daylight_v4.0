@@ -103,6 +103,24 @@
         },
         "approver": {
           "type": "string"
+        },
+        "handoff_scorer": {
+          "type": "string"
+        }
+      }
+    },
+    "scoring": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "handoff_enabled": {
+          "type": "boolean",
+          "description": "Score one review-ready handoff in ten (by run ID) with an advisory scorer (default false). The score never changes the result, approval or CI"
+        },
+        "timeout_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Longest the scorer call may run before it is killed and recorded as unavailable (default 300)"
         }
       }
     },
@@ -238,6 +256,10 @@
             "dream": {
               "type": "number",
               "exclusiveMinimum": 0
+            },
+            "handoff_scorer": {
+              "type": "number",
+              "exclusiveMinimum": 0
             }
           }
         }
@@ -251,6 +273,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Red CI results per run before it stops for a human (default 2)"
+        },
+        "required_checks": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Check names that must each succeed on the PR head for a review-ready handoff (default none). Skipped, neutral, pending, missing or any non-success duplicate-named check fails it. Required checks must have no path filters"
         },
         "timeout_s": {
           "type": "number",

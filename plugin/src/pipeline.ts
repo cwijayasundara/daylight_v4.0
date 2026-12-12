@@ -26,11 +26,14 @@ import { markDocsTask, DOC_FILES } from './docs.ts';
 import { classify } from './tiers.ts';
 import { git } from './worktree.ts';
 import { waitForChecks, failureLog } from './ci.ts';
+import { openPrUrl, buildBody } from './pr.ts';
 import { append, auditFile, runId } from './lib/events.ts';
 import { load as loadEvents, touchpoints } from './metrics.ts';
 import { render as renderReport } from './report.ts';
 import { isTestCommand } from './lib/testcmd.ts';
 import { withFileLock } from './lib/lock.ts';
+import { scoreHandoff } from './handoff-score.ts';
+import { reflect } from './reflect.ts';
 const bashCommand = (input: unknown): string => { if (input && typeof input === 'object') return String((input as any).command ?? ''); try { return String(JSON.parse(String(input)).command ?? input); } catch { const m = /"command"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(String(input ?? '')); return m ? m[1] : String(input ?? ''); } };
 
 const PLUGIN = join(dirname(fileURLToPath(import.meta.url)), '..'), CLI = join(PLUGIN, 'src/cli.ts');
@@ -47,7 +50,7 @@ export const designPrompt = (o: { skill: string; prd: string; dir: string; brown
 export const plannerPrompt = (specPath: string, cli: string, err: string) =>
   'Read ' + specPath + ' and (if present) .daylight/ingest/conventions.md. Write .daylight/plan.json: {"tasks":[{"id":"t1","title":"..","acs":["AC-1"],"paths":["src/","tests/"],"deps":[],"size":"small|medium|large","risky":false}]}. Rules: every AC in spec.md appears in some task. Shape: ONE behaviour task holding every [test] and [sensor] AC (directory-level paths such as "src/"), unless the spec has more than about 8 [test] ACs; then at most four focused behaviour tasks (~4-6 ACs each so every task finishes well under 5 minutes) that form a dependency graph: a task depends on another only when it needs the code of that task. Tasks with no dependency between them run in parallel, so their non-test paths must be disjoint (name files or subdirectories, not a shared "src/"). Mark a task "manifests": true if it must change dependency manifests or lockfiles (pyproject.toml, uv.lock, package.json ...); two tasks that can run at the same time must never both be marked. Then exactly ONE delivery task, last, holding every [run] AC (paths Dockerfile, docker-compose.yml, .dockerignore, scripts/, package.json), depending on all the other tasks; it is verified by building and running the container, so give it no [test] ACs. At most four behaviour tasks plus one delivery task. A task may edit the files of the tasks it depends on and its own tests, always. Do NOT create a task that only adds tests for behaviour another task implements; every behaviour task writes its own failing-first tests. Do not set "tdd". Then run node ' + cli + ' plan check --spec ' + specPath + ' --plan .daylight/plan.json' + (err ? '\nFix: ' + err : '');
 
-type RunOpts = { base: string; baseExplicit?: boolean; agents: boolean; resume?: boolean; stopAfter?: string; designFrom?: string; planFrom?: string };
+type RunOpts = { base: string; baseExplicit?: boolean; agents: boolean; resume?: boolean; stopAfter?: string; designFrom?: string; planFrom?: string; handoff?: 'pr' | 'delivery' };
 /** A live pid in .daylight/run.lock, or null. */
 export function liveRunLock(cwd: string): number | null {
   const p = join(cwd, '.daylight/run.lock');
@@ -78,6 +81,12 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   if (o.resume && oldRs?.run !== run) return { ok: false, stage: 'start', msg: 'no run "' + run + '" to resume' + (oldRs?.run ? ' (the recorded run is "' + oldRs.run + '"; run with DAYLIGHT_RUN=' + oldRs.run + ')' : '') + '; gate state left untouched' };
   if (o.resume && o.baseExplicit && o.base !== oldRs.base) return { ok: false, stage: 'start', msg: 'resume uses the recorded base ' + oldRs.base + '; start a new run to change it' };
   if (o.resume) o = { ...o, base: oldRs.base };
+  const mode = o.resume ? (oldRs.handoff ?? 'delivery') : (o.handoff ?? 'delivery'), handoff = mode === 'pr'; // older checkpoints are delivery runs
+  if (o.resume && o.handoff && o.handoff !== mode) return { ok: false, stage: 'start', msg: 'resume uses the recorded workflow ' + mode + '; start a new run to change it' };
+  const req: string[] = handoff ? cfg.ci?.required_checks ?? [] : [];
+  if (handoff && git(cwd, ['remote']).stdout.trim() === '') return { ok: false, stage: 'start', msg: '--handoff pr needs a GitHub-backed repository: this checkout has no git remote' };
+  if (handoff && !req.length) return { ok: false, stage: 'start', msg: '--handoff pr needs a nonempty ci.required_checks list in daylight.yaml' };
+  if (handoff && cfg.gates?.pr?.human_required) return { ok: false, stage: 'start', msg: '--handoff pr cannot satisfy gates.pr.human_required: a review-ready handoff never records a human approval here; GitHub branch protection supplies the human approval. Unset gates.pr.human_required or use the delivery workflow' };
   const baseRef = 'refs/heads/' + o.base;
   const base = git(cwd, ['rev-parse', '--verify', baseRef + '^{commit}']);
   if (base.status !== 0) return { ok: false, stage: 'start', msg: 'could not resolve base branch ' + o.base };
@@ -107,7 +116,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   } catch (e) { return { ok: false, stage: 'triage', msg: (e as Error).message }; }
   const fingerprint = (ref: string) => createHash('sha256').update(content + '\n' + ref).digest('hex');
   const input = fingerprint(baseSha);
-  let rs: any = { run, base: o.base, baseSha, input, prd: arg, ...(issue ? { issue: wi } : {}), phases: {}, tasks: {} };
+  let rs: any = { run, base: o.base, baseSha, input, prd: arg, ...(handoff ? { handoff: 'pr' } : {}), ...(issue ? { issue: wi } : {}), phases: {}, tasks: {} };
   if (o.resume) {
     if (oldRs.input === input || (!oldRs.baseSha && oldRs.input === fingerprint(o.base))) {
       rs = { ...oldRs, ...rs, prd: oldRs.prd ?? arg, phases: oldRs.phases, tasks: oldRs.tasks };
@@ -137,12 +146,15 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     writeFileSync(out, renderReport(f, run, cwd));
     return out;
   };
-  const stop = (stage: string, msg: string): Result => { append(f, { kind: 'x_stop_run', phase: stage, msg }); return { ok: false, stage, msg, report: writeReport() }; };
+  const hoFile = join(cwd, '.daylight/handoff.json');
+  /** A published handoff is only true while its head and checks hold: any stop, and any new run, withdraws it. */
+  const withdraw = (why: string) => { if (!existsSync(hoFile)) return; unlinkSync(hoFile); append(f, { kind: 'x_handoff_withdrawn', phase: 'handoff', reason: why.slice(0, 200) }); };
+  const stop = (stage: string, msg: string): Result => { if (handoff) withdraw(stage + ': ' + msg); append(f, { kind: 'x_stop_run', phase: stage, msg }); return { ok: false, stage, msg, report: writeReport() }; };
   /** A stop that waits on a person: write the gate request with the one command to run, and notify. */
   const stopHuman = (stage: string, msg: string, gate: 'design' | 'pr' | 'escalation', evidence: string[]): Result => {
     const env = 'DAYLIGHT_RUN=' + run + ' node ' + CLI;
     const how = gate === 'design' ? env + ' approve design [--feedback "..."]\n' + env + ' reject design --feedback "..."   (either one resumes the run)'
-      : gate === 'pr' ? env + ' approve pr   (merges, deploys, reflects)\n' + env + ' reject pr --feedback "..."   (resumes into a fix round)'
+      : gate === 'pr' ? (handoff ? '' : env + ' approve pr   (merges, deploys, reflects)\n') + env + ' reject pr --feedback "..."   (resumes into a fix round)'
       : 'fix the cause, then: ' + env + ' run ' + arg + ' --resume';
     requestHuman(cwd, cfg, { gate, head: gate === 'pr' ? git(cwd, ['rev-parse', branch]).stdout.trim() : undefined, subject: 'daylight run ' + run + ' needs you at ' + stage + ': ' + msg.split('\n')[0].slice(0, 120), evidence, command: how });
     return stop(stage, msg);
@@ -153,6 +165,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   };
   /** A call that spent its budget stops the run for a person: the same call would spend it again. */
   const stopBudget = (stage: string, role: string, over: string) => stopHuman(stage, role + ' call stopped: ' + over, 'escalation', ['.daylight/audit/' + run + '.jsonl']);
+  if (handoff && !o.resume) withdraw('a new run started');
   if (o.agents) { cfg.gates.design.approver = 'agent'; cfg.gates.pr.approver = 'agent'; }
   const prdErr = prdCheck(content); if (prdErr.length) return stop('triage', prdErr.join('; '));
   const t = await ph('triage', () => triage(wi, cfg, cwd)); if (t.route === 'human') return stop('triage', 'routed to a human: ' + t.rationale);
@@ -275,9 +288,12 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   };
   const checks = async (candidate: string): Promise<(Result & { final?: boolean }) | null> => {
     const noteFail = (r: Result | null) => { if (r) append(f, { kind: 'x_check', phase: r.stage, stage: r.stage, ok: false, msg: r.msg.slice(0, 400) }); return r; };
+    const noteOk = (stage: string) => append(f, { kind: 'x_check', phase: stage, stage, ok: true, head: candidate }); // evidence for the handoff: this stage passed for this head
     const gate = await ph('sensors', () => { const r = runFast(cwd, cfg, undefined, { docs, cacheRoot: cwd }); return { ok: r.ok, msg: r.results.flatMap((x) => x.messages).join('\n') }; });
     if (!gate.ok) return noteFail({ ok: false, stage: 'sensors', msg: gate.msg });
+    noteOk('sensors');
     const tr = await ph('trace', () => cmd(['trace', '--spec', join(dir, 'spec.md')])); if (tr.status !== 0) return noteFail({ ok: false, stage: 'trace', msg: tr.stdout });
+    noteOk('trace');
     const sc = cmd(['scope', 'check', '--plan', planFile, '--base', baseSha]); if (sc.status !== 0) return { ok: false, stage: 'scope', msg: sc.stderr };
     // the judge and both reviews read the same finished branch and do not depend on each other: run them concurrently
     const [j, reviewErr] = await Promise.all([
@@ -287,6 +303,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     if (j.status === BUDGET_EXIT) return { ...noteFail({ ok: false, stage: 'judge', msg: 'judge call stopped: ' + j.stderr.trim() })!, final: true }; // no re-judge, no fix task
     if (reviewErr) return { ...noteFail({ ok: false, stage: 'review', msg: reviewErr })!, final: true }; // before the judge verdict: a failed review never becomes a fix task
     if (j.status !== 0) return noteFail({ ok: false, stage: 'judge', msg: j.stdout });
+    noteOk('judge');
     return null;
   };
   const reviewText = () => ['code-review', 'security-review'].map((k) => { const f = join(cwd, '.daylight/reviews', k + '.txt'); return existsSync(f) ? '## ' + k + '\n' + readFileSync(f, 'utf8').slice(0, 6000) : ''; }).join('\n');
@@ -338,16 +355,47 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     return { matrix: tr ? JSON.parse(tr).rows : [], sensorsOk: true, scopeErrors: [], judge: judge === 'pass' || judge === 'fail' || judge === 'inconclusive' ? judge : 'missing', reviews, addressed: addressedKeys(cwd) };
   };
   const rounds = Math.min(2, cfg.retries.design);
-  let tier: 'low' | 'medium' | 'high' = 'low', head = '', prDone = false;
+  let tier: 'low' | 'medium' | 'high' = 'low', head = '', prDone = false, ciId = '';
+  /** Publishes .daylight/handoff.json for the verified head once PR, checks and every evidence kind are known to cover it. */
+  /** After a review-ready handoff: the sampled advisory score, then reflection. Neither can change the result. */
+  const afterHandoff = async (h: string, evidence: Record<string, string[]>) => {
+    try { await scoreHandoff(cwd, cfg, run, h, evidence); } catch { /* advisory */ }
+    try { reflect(cwd, run); } catch { /* advisory */ }
+  };
+  const handoffReady = async (): Promise<Result> => {
+    if (currentHead() !== head) return stop('handoff', 'the run branch moved after verification; resume to check the new head');
+    const prUrl = openPrUrl(cwd, branch);
+    if (!prUrl) return stop('handoff', 'the pull request for ' + branch + ' is not open');
+    const evs = loadEvents(f), { evidence, gaps } = handoffEvidence(evs, head, baseSha, ciId);
+    if (gaps.length) return stop('handoff', 'evidence is incomplete or does not cover ' + head.slice(0, 7) + ': ' + gaps.join(', '));
+    const tmpFile = hoFile + '.' + process.pid + '.tmp';
+    writeFileSync(tmpFile, JSON.stringify({ run, prUrl, baseSha, headSha: head, requiredChecks: req, evidence }, null, 2)); renameSync(tmpFile, hoFile);
+    const ready = new Set<string>(); for (const e of evs) { if (e.kind === 'x_review_ready') ready.add(e.head); else if (e.kind === 'x_handoff_withdrawn') ready.clear(); }
+    if (!ready.has(head)) append(f, { kind: 'x_review_ready', phase: 'handoff', head, pr: prUrl, base: baseSha });
+    await afterHandoff(head, evidence);
+    return { ok: true, stage: 'review-ready', msg: 'review-ready: ' + prUrl + ' at ' + head.slice(0, 7) + '; merge on GitHub (.daylight/handoff.json)', report: writeReport() };
+  };
   const resumedHead = git(cwd, ['rev-parse', 'HEAD']).stdout.trim();
   const humanDone = humanApprovedHead(cwd, resumedHead); // bug 3: a human approval of this exact head is final; do not re-run checks or the agent approver over it
   if (humanDone) { head = resumedHead; tier = classify(git(cwd, ['diff', '--name-only', baseSha + '...HEAD']).stdout.split('\n').filter(Boolean), '', cfg).tier ?? 'low'; append(f, { kind: 'x_human_gate_kept', phase: 'gate2', head, tier }); }
+  const prGate = load(cwd).gates.pr, lastPr = (prGate.decisions ?? []).at(-1);
+  const humanRejectedHead = !humanDone && prGate.status === 'rejected' && lastPr?.source === 'human' && lastPr.head === resumedHead;
+  if (handoff && !rs.pendingReview && !humanRejectedHead && existsSync(hoFile)) { // a published handoff: the same head only revalidates the PR and its required checks (a person's rejection of this head is not revalidated away)
+    let prior: any = {}; try { prior = JSON.parse(readFileSync(hoFile, 'utf8')); } catch { /* unreadable: verify from scratch */ }
+    if (prior.run === run && prior.headSha === resumedHead && prior.baseSha === baseSha && git(cwd, ['rev-parse', '--verify', baseRef]).stdout.trim() === baseSha && JSON.stringify(prior.requiredChecks) === JSON.stringify(req)) {
+      const c = await ph('ci', () => waitForChecks(cwd, branch, resumedHead, cfg, req));
+      append(f, { kind: 'x_ci', phase: 'ci', state: c.state, head: resumedHead, detail: c.detail });
+      const url = openPrUrl(cwd, branch);
+      if (c.state === 'green' && url) { await afterHandoff(resumedHead, prior.evidence ?? {}); return { ok: true, stage: 'review-ready', msg: 'review-ready: ' + url + ' at ' + resumedHead.slice(0, 7) + ' (revalidated)', report: writeReport() }; }
+      return stopHuman('ci', 'the published handoff no longer holds: ' + (url ? 'CI ' + c.state + ': ' + c.detail : 'the pull request is not open'), 'escalation', ['.daylight/audit/' + run + '.jsonl']);
+    }
+  }
+  if (handoff) withdraw('resume is re-verifying ' + resumedHead.slice(0, 7) + ': the published handoff no longer matches'); // stale evidence must not outlive the head it described
   if (!humanDone && rs.pendingReview) { // a fix re-review failed last time: it runs before anything judges the branch
     const x = await reviewFix();
     if (x) return stopHuman(x.stage, x.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl']);
   }
-  const prGate = load(cwd).gates.pr, lastPr = (prGate.decisions ?? []).at(-1);
-  if (!humanDone && prGate.status === 'rejected' && lastPr?.source === 'human' && lastPr.head === resumedHead) { // a person rejected this exact head: their words drive one fix round first
+  if (humanRejectedHead) { // a person rejected this exact head: their words drive one fix round first
     append(f, { kind: 'x_human_fix', phase: 'fix', head: resumedHead, feedback: prGate.feedback ?? '' });
     const x = await fixTask(1, 'A human reviewer rejected the PR:\n' + (prGate.feedback ?? ''), 'checks');
     if (x) return stopHuman(x.stage, x.stage === 'fix' ? 'fix task for the human review not passed' : x.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl']);
@@ -360,56 +408,71 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     const changed = git(cwd, ['diff', '--name-only', baseSha + '...HEAD']).stdout.split('\n').filter(Boolean);
     tier = classify(changed, '', cfg).tier ?? 'low';
     append(f, { kind: 'x_tier', phase: 'pr', tier, changed: changed.length });
-    const pr = await ph('pr', () => (prDone ? cmd(['pr', 'update', '--branch', branch, ...(remote ? [] : ['--local'])]) : cmd(['pr', 'create', '--branch', branch, '--base', o.base, '--title', 'Daylight: ' + wi.title, ...(remote ? [] : ['--local', '--no-push'])])));
-    if (pr.status !== 0) return stop('pr', pr.stderr);
-    prDone = true; append(f, { kind: 'x_pr', phase: 'pr', out: pr.stdout.trim().slice(0, 200) });
     head = candidate;
-    if (remote) { // spec 4: CI on the pushed head is evidence for Gate 2; a red result gets a fix task of its own, not a review fix round
-      const c = await ph('ci', () => waitForChecks(cwd, branch, head, cfg));
-      append(f, { kind: 'x_ci', phase: 'ci', state: c.state, head, detail: c.detail });
-      const evidence = ['.daylight/audit/' + run + '.jsonl', '.daylight/pr-body.md'];
-      if (c.state === 'red') {
-        const redHeads: string[] = (rs.ciRedHeads ??= []);
-        if (!redHeads.includes(head)) { redHeads.push(head); save(); }
-        if (redHeads.length >= cfg.ci.max_rounds) return stopHuman('ci', 'CI red on ' + head.slice(0, 7) + ' (' + redHeads.length + ' red heads, ci.max_rounds ' + cfg.ci.max_rounds + '): ' + c.detail, 'escalation', evidence);
-        const x = await fixTask(round + 1, 'CI failed:\n' + failureLog(cwd, c.failed), 'checks', [], head);
-        if (x) return stopHuman(x.stage, x.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl']);
-        round--; continue; // a CI fix does not use up a review fix round
+    const publish = async (): Promise<Result | 'again' | null> => {
+      if (handoff && !prDone && loadEvents(f).some((e) => e.kind === 'x_pr') && !openPrUrl(cwd, branch)) return stopHuman('pr', 'the pull request was closed; reopen it or start a new run', 'escalation', ['.daylight/audit/' + run + '.jsonl']); // a PR this run opened is gone: do not open a second one
+      const pr = await ph('pr', () => (prDone ? cmd(['pr', 'update', '--branch', branch, ...(remote ? [] : ['--local'])]) : cmd(['pr', 'create', '--branch', branch, '--base', o.base, '--title', 'Daylight: ' + wi.title, ...(remote ? [] : ['--local', '--no-push'])])));
+      if (pr.status !== 0) return stop('pr', pr.stderr);
+      prDone = true; append(f, { kind: 'x_pr', phase: 'pr', out: pr.stdout.trim().slice(0, 200) });
+      if (remote) { // spec 4: CI on the pushed head is evidence for Gate 2; a red result gets a fix task of its own, not a review fix round
+        const c = await ph('ci', () => waitForChecks(cwd, branch, head, cfg, req));
+        const ciEv = append(f, { kind: 'x_ci', phase: 'ci', state: c.state, head, detail: c.detail });
+        const evidence = ['.daylight/audit/' + run + '.jsonl', '.daylight/pr-body.md'];
+        if (c.state === 'red') {
+          const redHeads: string[] = (rs.ciRedHeads ??= []);
+          if (!redHeads.includes(head)) { redHeads.push(head); save(); }
+          if (redHeads.length >= (handoff ? Math.min(cfg.ci.max_rounds, 2) : cfg.ci.max_rounds)) return stopHuman('ci', 'CI red on ' + head.slice(0, 7) + ' (' + redHeads.length + ' red heads, ci.max_rounds ' + cfg.ci.max_rounds + '): ' + c.detail, 'escalation', evidence);
+          const x = await fixTask(round + 1, 'CI failed:\n' + failureLog(cwd, c.failed), 'checks', [], head);
+          if (x) return stopHuman(x.stage, x.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl']);
+          return 'again'; // a CI fix does not use up a review fix round
+        }
+        if (c.state !== 'green' && c.state !== 'skipped') return stopHuman('ci', 'CI ' + c.state + ' on ' + head.slice(0, 7) + ': ' + c.detail, 'escalation', evidence);
+        if (c.state === 'skipped') { const u = cmd(['pr', 'update', '--branch', branch]); if (u.status !== 0) return stop('pr', u.stderr); } else ciId = ciEv.id; // the body now says there is no CI
+      } else append(f, { kind: 'x_ci', phase: 'ci', state: 'skipped', head, detail: 'no remote' }); // spec 4: no remote, nothing to wait for; audited
+      return null;
+    };
+    const judge = async (): Promise<Result | 'approved' | 'fixed'> => {
+      let d: any = { decision: 'reject', feedback: 'unparseable approver output' };
+      // ADR-022: Gate 2 is deterministic over the evidence; the Opus approver is consulted only for the high tier
+      const ev = gate2Evidence();
+      const g2 = gate2(ev);
+      append(f, { kind: 'x_gate2_eval', phase: 'gate2', decision: g2.decision, reasons: g2.reasons, blocking: g2.blocking.length, advisory: g2.advisory.length, tier });
+      if (g2.decision === 'reject') {
+        if (!g2.blocking.length) return stop('gate2', 'Gate 2 evidence incomplete: ' + g2.reasons.join('; '));
+        d = { decision: 'reject', feedback: g2.blocking.map(findingFeedback).join('\n') };
+        decide(cwd, 'pr', { decision: 'reject', source: 'agent', feedback: d.feedback, dir, cap: cfg.retries.design, model: 'deterministic', head });
+      } else if (tier !== 'high') {
+        decide(cwd, 'pr', { decision: 'approve', source: 'agent', feedback: '', scores: {}, dir, cap: cfg.retries.design, model: 'deterministic', head });
+      } else {
+        const stopped = await ph('gate2', async (): Promise<Result | undefined> => {
+          if (handoff) { mkdirSync(join(cwd, '.daylight'), { recursive: true }); writeFileSync(join(cwd, '.daylight/pr-body.md'), buildBody(cwd).body); } // the handoff order judges before publishing: the approver must read a body for this head
+          const a = await ask('approver', 'gate2', cfg.models.approver, 'high', 'Apply the pr-rubric skill (' + join(PLUGIN, 'skills/pr-rubric/SKILL.md') + ') to this PR. Body: .daylight/pr-body.md. Diff stat:\n' + git(cwd, ['diff', '--stat', baseSha + '...HEAD']).stdout + '\nReply ONLY JSON {"decision":"approve|reject","scores":{},"feedback":""}');
+          if (a.over) return stopBudget('gate2', 'approver', a.over);
+          try { d = extractJson(a.text); } catch { /* keep reject */ }
+          decide(cwd, 'pr', { decision: d.decision, source: 'agent', feedback: d.feedback, scores: d.scores, dir, cap: cfg.retries.design, model: cfg.models.approver, head });
+          return undefined;
+        });
+        if (stopped) return stopped;
       }
-      if (c.state !== 'green' && c.state !== 'skipped') return stopHuman('ci', 'CI ' + c.state + ' on ' + head.slice(0, 7) + ': ' + c.detail, 'escalation', evidence);
-      if (c.state === 'skipped') { const u = cmd(['pr', 'update', '--branch', branch]); if (u.status !== 0) return stop('pr', u.stderr); } // the body now says there is no CI
-    } else append(f, { kind: 'x_ci', phase: 'ci', state: 'skipped', head, detail: 'no remote' }); // spec 4: no remote, nothing to wait for; audited
-    let d: any = { decision: 'reject', feedback: 'unparseable approver output' };
-    // ADR-022: Gate 2 is deterministic over the evidence; the Opus approver is consulted only for the high tier
-    const ev = gate2Evidence();
-    const g2 = gate2(ev);
-    append(f, { kind: 'x_gate2_eval', phase: 'gate2', decision: g2.decision, reasons: g2.reasons, blocking: g2.blocking.length, advisory: g2.advisory.length, tier });
-    if (g2.decision === 'reject') {
-      if (!g2.blocking.length) return stop('gate2', 'Gate 2 evidence incomplete: ' + g2.reasons.join('; '));
-      d = { decision: 'reject', feedback: g2.blocking.map(findingFeedback).join('\n') };
-      decide(cwd, 'pr', { decision: 'reject', source: 'agent', feedback: d.feedback, dir, cap: cfg.retries.design, model: 'deterministic', head });
-    } else if (tier !== 'high') {
-      decide(cwd, 'pr', { decision: 'approve', source: 'agent', feedback: '', scores: {}, dir, cap: cfg.retries.design, model: 'deterministic', head });
-    } else {
-      const stopped = await ph('gate2', async (): Promise<Result | undefined> => {
-        const a = await ask('approver', 'gate2', cfg.models.approver, 'high', 'Apply the pr-rubric skill (' + join(PLUGIN, 'skills/pr-rubric/SKILL.md') + ') to this PR. Body: .daylight/pr-body.md. Diff stat:\n' + git(cwd, ['diff', '--stat', baseSha + '...HEAD']).stdout + '\nReply ONLY JSON {"decision":"approve|reject","scores":{},"feedback":""}');
-        if (a.over) return stopBudget('gate2', 'approver', a.over);
-        try { d = extractJson(a.text); } catch { /* keep reject */ }
-        decide(cwd, 'pr', { decision: d.decision, source: 'agent', feedback: d.feedback, scores: d.scores, dir, cap: cfg.retries.design, model: cfg.models.approver, head });
-        return undefined;
-      });
-      if (stopped) return stopped;
-    }
-    const st = load(cwd).gates.pr.status;
-    if (st === 'escalated') return stopHuman('gate2', 'Gate 2 escalated to a human after repeated rejections', 'pr', ['.daylight/pr-body.md', '.daylight/trace.json', '.daylight/reviews/']);
-    if (st === 'approved') break;
-    if (round === rounds) return stopHuman('gate2', 'Gate 2 still rejecting after ' + rounds + ' fix rounds: ' + d.feedback, 'pr', ['.daylight/pr-body.md', '.daylight/trace.json', '.daylight/reviews/']);
-    // findings are closed on evidence in reviewFix; a reject without blocking findings (the high-tier approver) still needs a fix, with no findings to close
-    const x = await fixTask(round + 1, 'Gate 2 reviewer rejected:\n' + d.feedback + '\n' + reviewText(), g2.blocking.length ? 'findings' : 'checks', g2.blocking);
-    if (x) return stopHuman(x.stage, x.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl']);
+      const st = load(cwd).gates.pr.status;
+      if (st === 'escalated') return stopHuman('gate2', 'Gate 2 escalated to a human after repeated rejections', 'pr', ['.daylight/pr-body.md', '.daylight/trace.json', '.daylight/reviews/']);
+      if (st === 'approved') return 'approved';
+      if (round === rounds) return stopHuman('gate2', 'Gate 2 still rejecting after ' + rounds + ' fix rounds: ' + d.feedback, 'pr', ['.daylight/pr-body.md', '.daylight/trace.json', '.daylight/reviews/']);
+      // findings are closed on evidence in reviewFix; a reject without blocking findings (the high-tier approver) still needs a fix, with no findings to close
+      const x = await fixTask(round + 1, 'Gate 2 reviewer rejected:\n' + d.feedback + '\n' + reviewText(), g2.blocking.length ? 'findings' : 'checks', g2.blocking);
+      return x ? stopHuman(x.stage, x.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl']) : 'fixed';
+    };
+    // review-ready: blocking local findings are resolved before this head is published; the delivery order publishes first
+    const g1 = handoff ? await judge() : null;
+    if (g1 && typeof g1 !== 'string') return g1;
+    if (g1 === 'fixed') continue;
+    const p = await publish(); if (p === 'again') { round--; continue; } if (p) return p;
+    if (g1) break;
+    const g = await judge(); if (typeof g !== 'string') return g; if (g === 'approved') break;
   }
-  const sat = cmd(['gate', 'satisfied', 'pr', '--tier', tier, '--head', head]);
+  const sat = cmd(['gate', 'satisfied', 'pr', '--tier', tier, '--head', head, ...(handoff ? ['--handoff'] : [])]);
   if (sat.status !== 0) return stopHuman('gate2', 'Gate 2 not satisfied (a human decision is needed): ' + sat.stdout, 'pr', ['.daylight/pr-body.md', '.daylight/trace.json', '.daylight/reviews/']);
+  if (handoff) return handoffReady(); // GitHub owns the merge: nothing below runs
   if (git(cwd, ['rev-parse', '--verify', baseRef]).stdout.trim() !== baseSha) return stop('merge', 'base branch ' + o.base + ' moved from ' + baseSha + '; start a new run against the updated base');
   const baseCheckout = git(cwd, ['checkout', '-q', o.base]);
   if (baseCheckout.status !== 0) return stop('merge', 'could not check out the base branch: ' + baseCheckout.stderr.trim());
@@ -419,6 +482,17 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   append(f, { kind: 'x_deploy_result', phase: 'deploy', ok: dep.status === 0, head, out: (dep.stdout + dep.stderr).slice(-300) });
   await ph('reflect', () => cmd(['reflect', '--run', run]));
   return dep.status === 0 ? { ok: true, stage: 'done', msg: 'deployed; ' + dep.stdout.trim(), report: writeReport() } : stop('deploy', dep.stdout + dep.stderr);
+}
+
+/** The audit events that cover `head` for each handoff evidence kind (ids), and the kinds with none. A check counts only for this head; a review only as the full
+ *  base..head range or a fix-diff review chained back to one. Pure over the audit events. */
+export function handoffEvidence(evs: any[], head: string, baseSha: string, ciId: string): { evidence: Record<string, string[]>; gaps: string[] } {
+  const last = (fn: (e: any) => boolean) => [...evs].reverse().find(fn)?.id as string | undefined;
+  const chk = (st: string) => last((e) => e.kind === 'x_check' && e.ok === true && e.stage === st && e.head === head);
+  const reviewEv = (k: string, h: string): any => [...evs].reverse().find((e) => (e.kind === 'x_review' || e.kind === 'x_review_skipped') && e.review === k && String(e.range).endsWith('..' + h));
+  const rv = (k: string, h = head, seen = new Set<string>()): string | undefined => { const e = reviewEv(k, h), from = e && String(e.range).split('..')[0]; if (!e || seen.has(h)) return undefined; seen.add(h); return from === baseSha || rv(k, from, seen) ? e.id : undefined; };
+  const evidence: Record<string, string[]> = Object.fromEntries(Object.entries({ tests: chk('sensors'), trace: chk('trace'), judge: chk('judge'), codeReview: rv('code-review'), securityReview: rv('security-review'), ci: ciId }).map(([k, v]) => [k, v ? [v] : []]));
+  return { evidence, gaps: Object.keys(evidence).filter((k) => !evidence[k].length) };
 }
 
 /** Per-phase seconds, tokens and the demo evidence summary, computed from the audit log only. */

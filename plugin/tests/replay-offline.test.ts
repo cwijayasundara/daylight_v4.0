@@ -1,20 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, chmodSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, chmodSync, writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { join, basename } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { cli, events, tmp, PLUGIN } from './helpers.ts';
-import { replay, pareto, type ReplayRow } from '../src/replay.ts';
+import { replay, pareto, replayPassed, type ReplayRow } from '../src/replay.ts';
 
 // Frozen-plan offline replay (STATUS "next" after deep-dive 2): the recorded bh11 corpus plan — the run where t3/t4 failed differently
 // every time — exercised through the REAL inner loop with a stubbed claude: $0, no model, no Docker. Proves the new harness shape
 // (shared contract, red-at-base TDD, AC modes, delivery check, audit) runs the hardest recorded plan end-to-end.
 const sh = (d: string, c: string) => spawnSync('bash', ['-c', c], { cwd: d, encoding: 'utf8' });
 const env = { DAYLIGHT_RUN: 'r1' };
-const makeStub = () => {
+const makeStub = (record?: string) => {
   const stub = join(tmp(), 'stub.sh');
   writeFileSync(stub, [
     '#!/bin/bash',
+    ...(record ? ['echo "$DAYLIGHT_ROLE|$DAYLIGHT_AUDIT_ROOT|$PWD" >> ' + JSON.stringify(record)] : []),
     'if [[ "$*" == *"--agent daylight:evaluator"* ]]; then',
     '  echo \'{"result":"{\\"verdict\\":\\"pass\\",\\"criteria\\":[]}"}\'',
     'else',
@@ -107,4 +109,120 @@ test('offline replay: multi-config replay emits Pareto summary naming the cheape
   delete process.env.DAYLIGHT_CLAUDE;
   assert.match(table, /\| sonnet-eval\.yaml \| 1\/1 \(100%\) \| \$[0-9.]+ \| \$[0-9.]+ \| yes \|/, table);
   assert.match(table, /\| opus-eval\.yaml \| 1\/1 \(100%\) \| \$[0-9.]+ \| \$[0-9.]+ \| no \|/, table);
+});
+
+// --- Task 1: frozen-plan replay scoring must demand every planned task, not just the last verdict ---
+const gitInit = (d: string) => sh(d, 'git init -q -b main && git add -A && git -c user.name=t -c user.email=t@t commit -qm init');
+const BH = join(PLUGIN, 'tests/cases/bh11');
+const ev = (task: string, verdict: string) => ({ id: 'e', ts: '', run: 'r', kind: 'verdict', sha_prev: '', task, verdict });
+const allPass = JSON.stringify({ t1: 'passed', t2: 'passed' });
+const okEv = [ev('t1', 'pass'), ev('t2', 'pass')];
+const replayWithStub = (cases: string, n: number, cfgs: string[]) => {
+  process.env.DAYLIGHT_CLAUDE = makeStub();
+  try { return replay(cases, n, cfgs); } finally { delete process.env.DAYLIGHT_CLAUDE; }
+};
+const incompleteCase = (cases: string) => {
+  const d = join(cases, 'bh11'); cpSync(BH, d, { recursive: true });
+  const plan = JSON.parse(readFileSync(join(d, 'plan.json'), 'utf8')); plan.tasks[plan.tasks.length - 1].deps.push('missing-task');
+  writeFileSync(join(d, 'plan.json'), JSON.stringify(plan)); gitInit(d); return d;
+};
+
+test('replayPassed: true only when every planned task passed with a final pass verdict and sensors passed', () => {
+  assert.equal(replayPassed(['t1', 't2'], 0, allPass, okEv, true), true);
+  assert.equal(replayPassed([], 0, '{}', [], true), false, 'no tasks');
+  assert.equal(replayPassed(['t1', 't2'], 0, 'not json', okEv, true), false, 'invalid JSON');
+  assert.equal(replayPassed(['t1', 't2'], 1, allPass, okEv, true), false, 'nonzero exit');
+  assert.equal(replayPassed(['t1', 't2'], null, allPass, okEv, true), false, 'killed child');
+  assert.equal(replayPassed(['t1', 't2'], 0, JSON.stringify({ t1: 'passed' }), okEv, true), false, 'missing status');
+  for (const s of ['blocked', 'escalated', 'failed']) assert.equal(replayPassed(['t1', 't2'], 0, JSON.stringify({ t1: 'passed', t2: s }), okEv, true), false, s);
+  assert.equal(replayPassed(['t1', 't2'], 0, allPass, [ev('t1', 'pass')], true), false, 'missing passing evidence for t2');
+  assert.equal(replayPassed(['t1', 't2'], 0, allPass, [ev('t1', 'pass'), ev('t2', 'inconclusive')], true), false, 'inconclusive is not a pass');
+  assert.equal(replayPassed(['t1', 't2'], 0, allPass, [...okEv, ev('t1', 'fail')], true), false, 'a later verdict for t1 masks nothing');
+  assert.equal(replayPassed(['t1', 't2'], 0, allPass, okEv, false), false, 'failing sensors');
+  assert.equal(replayPassed(['t1', 't2'], 0, '[]', okEv, true), false, 'a non-object status');
+});
+
+test('replayPassed: a task failure followed by its own passing retry passes; another task last cannot mask it', () => {
+  assert.equal(replayPassed(['t1', 't2'], 0, allPass, [ev('t1', 'fail'), ev('t1', 'pass'), ev('t2', 'pass')], true), true);
+  assert.equal(replayPassed(['t1', 't2'], 0, allPass, [ev('t1', 'pass'), ev('t2', 'fail'), ev('t1', 'pass')], true), false);
+});
+
+test('offline replay: a plan with a missing dependency scores 0/1 even though the sensors succeed, and ambient or copied audit logs cannot rescue it', () => {
+  const cases = tmp(), d = incompleteCase(cases), ambient = tmp();
+  const forged = ['t1', 't2', 't3', 't4'].map((x, i) => JSON.stringify({ id: 'e' + (i + 1), ts: '', run: 'replay-bh11', kind: 'verdict', sha_prev: 'genesis', role: 'harness', task: x, verdict: 'pass' })).join('\n') + '\n';
+  for (const root of [d, ambient]) { mkdirSync(join(root, '.daylight/audit'), { recursive: true }); writeFileSync(join(root, '.daylight/audit/replay-bh11.jsonl'), forged); }
+  process.env.DAYLIGHT_AUDIT_ROOT = ambient;
+  let table: string;
+  try { table = replayWithStub(cases, 1, [join(BH, 'daylight.yaml')]); } finally { delete process.env.DAYLIGHT_AUDIT_ROOT; }
+  assert.match(table, /\| daylight\.yaml \| 0\/1 \(0%\)/, table);
+  assert.doesNotMatch(table, /\| bh11 \| daylight\.yaml \| \$[0-9.]+ \| pass \| pass \|/, table);
+  assert.equal(readFileSync(join(ambient, '.daylight/audit/replay-bh11.jsonl'), 'utf8'), forged, 'the ambient audit is untouched');
+});
+
+test('offline replay: a fixture that is not a git repo is initialised in its copy and the original stays untouched', () => {
+  const cases = tmp(), d = join(cases, 'bh11'); cpSync(BH, d, { recursive: true });
+  const table = replayWithStub(cases, 1, [join(BH, 'daylight.yaml')]);
+  assert.match(table, /\| bh11 \| daylight\.yaml \| \$0\.0000 \| pass \| pass \|/, table);
+  assert.equal(existsSync(join(d, '.git')), false);
+});
+
+test('offline replay: an invalid plan is a failed case and the matrix continues', () => {
+  const cases = tmp(), bad = join(cases, 'a-bad'), good = join(cases, 'bh11');
+  cpSync(BH, bad, { recursive: true }); writeFileSync(join(bad, 'plan.json'), '{nope'); cpSync(BH, good, { recursive: true }); gitInit(good);
+  const table = replayWithStub(cases, 2, [join(BH, 'daylight.yaml')]);
+  assert.match(table, /\| a-bad \| daylight\.yaml \| \$0\.0000 \| (pass|FAIL) \| invalid plan \|/, table);
+  assert.match(table, /\| bh11 \| daylight\.yaml \| \$0\.0000 \| pass \| pass \|/, table);
+  assert.match(table, /\| daylight\.yaml \| 1\/2 \(50%\)/, table);
+});
+
+test('offline replay: same-basename configs give distinct rows and relative config paths are resolved', () => {
+  const cases = tmp(), d = join(cases, 'bh11'), cfgs = tmp(); cpSync(BH, d, { recursive: true }); rmSync(join(d, 'daylight.yaml')); gitInit(d); // the copy has no config of its own: only the passed path can supply one
+  for (const sub of ['one', 'two']) { mkdirSync(join(cfgs, sub)); cpSync(join(BH, 'daylight.yaml'), join(cfgs, sub, 'daylight.yaml')); }
+  const table = replayWithStub(cases, 1, [join(cfgs, 'one/daylight.yaml'), join(cfgs, 'two/daylight.yaml')]);
+  const agg = table.split('| config | pass rate')[1];
+  assert.match(agg, /\| one\/daylight\.yaml \| 1\/1 \(100%\)/, table);
+  assert.match(agg, /\| two\/daylight\.yaml \| 1\/1 \(100%\)/, table);
+  const prev = process.cwd(); let rel: string;
+  process.chdir(cfgs); // a path that only resolves against this cwd, not the per-case copy the replay spawns in
+  try { rel = replayWithStub(cases, 1, ['one/daylight.yaml']); } finally { process.chdir(prev); }
+  assert.match(rel, /\| bh11 \| daylight\.yaml \| \$0\.0000 \| pass \| pass \|/, rel);
+});
+
+test('offline replay: generator and evaluator receive the replay audit root, not the case copy', () => {
+  const cases = tmp(), d = join(cases, 'bh11'), rec = join(tmp(), 'rec.txt'); cpSync(BH, d, { recursive: true }); gitInit(d);
+  process.env.DAYLIGHT_CLAUDE = makeStub(rec);
+  try { replay(cases, 1, [join(BH, 'daylight.yaml')]); } finally { delete process.env.DAYLIGHT_CLAUDE; }
+  const lines = readFileSync(rec, 'utf8').trim().split('\n').map((l) => l.split('|'));
+  assert.ok(lines.some((l) => l[0] === 'generator') && lines.some((l) => l[0] === ''), 'both roles were invoked');
+  for (const [role, root, pwd] of lines) {
+    assert.match(basename(root), /^replay-audit-/, role + ' audit root: ' + root);
+    assert.notEqual(root, pwd);
+    assert.ok(!pwd.startsWith(root), 'the audit root is outside the worktree');
+  }
+});
+
+test('replay CLI: exits nonzero when any case fails and zero when all pass', () => {
+  const env = { DAYLIGHT_CLAUDE: makeStub() };
+  const bad = tmp(); incompleteCase(bad);
+  const good = tmp(), gd = join(good, 'bh11'); cpSync(BH, gd, { recursive: true }); gitInit(gd);
+  const args = (c: string) => ['replay', '--cases', c, '--n', '1', '--configs', join(BH, 'daylight.yaml')];
+  const f = cli(args(bad), { env }), p = cli(args(good), { env });
+  assert.match(f.out, /0\/1 \(0%\)/, f.out + f.err); assert.notEqual(f.code, 0, 'failed case');
+  assert.match(p.out, /1\/1 \(100%\)/, p.out + p.err); assert.equal(p.code, 0, p.err);
+});
+
+test('offline replay: temp audit roots are removed after reading', () => {
+  const audits = () => new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('replay-audit-')));
+  const cases = tmp(), d = join(cases, 'bh11'); cpSync(BH, d, { recursive: true }); gitInit(d);
+  const before = audits(); replayWithStub(cases, 1, [join(BH, 'daylight.yaml')]);
+  assert.deepEqual([...audits()].filter((n) => !before.has(n)), []);
+});
+
+test('offline replay: a git init/commit failure is the case error, not a silent pass or crash', () => {
+  const cases = tmp(), d = join(cases, 'bh11'), tpl = tmp(); cpSync(BH, d, { recursive: true });
+  mkdirSync(join(tpl, 'hooks')); writeFileSync(join(tpl, 'hooks/pre-commit'), '#!/bin/sh\necho hook-rejected >&2\nexit 1\n'); chmodSync(join(tpl, 'hooks/pre-commit'), 0o755);
+  process.env.GIT_TEMPLATE_DIR = tpl; let table: string;
+  try { table = replayWithStub(cases, 1, [join(BH, 'daylight.yaml')]); } finally { delete process.env.GIT_TEMPLATE_DIR; }
+  assert.match(table, /\| bh11 \| daylight\.yaml \| \$0\.0000 \| FAIL \| git commit failed: /, table);
+  assert.match(table, /0\/1 \(0%\)/, table);
 });

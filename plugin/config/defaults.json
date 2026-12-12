@@ -27,7 +27,12 @@
     "wiki": "claude-sonnet-5-5",
     "reflection": "claude-sonnet-5-5",
     "dream": "claude-opus-5-5",
-    "approver": "claude-opus-5-5"
+    "approver": "claude-opus-5-5",
+    "handoff_scorer": "claude-sonnet-5-5"
+  },
+  "scoring": {
+    "handoff_enabled": false,
+    "timeout_s": 300
   },
   "effort": {
     "design": "high",
@@ -116,6 +121,7 @@
   },
   "ci": {
     "max_rounds": 2,
+    "required_checks": [],
     "timeout_s": 1800,
     "appear_s": 120,
     "poll_s": 15
@@ -136,7 +142,8 @@
       "gate": 3,
       "review": 6,
       "wiki": 1,
-      "dream": 5
+      "dream": 5,
+      "handoff_scorer": 1
     }
   },
   "notify": {

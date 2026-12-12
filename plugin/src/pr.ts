@@ -51,7 +51,7 @@ export function buildBody(cwd: string): { body: string; missing: string[] } {
   parts.push('Daylight-Run: ' + runId());
   return { body: parts.join('\n'), missing };
 }
-function openPrUrl(cwd: string, branch: string): string | undefined {
+export function openPrUrl(cwd: string, branch: string): string | undefined {
   const r = gh(cwd, ['pr', 'view', branch, '--json', 'state,url']);
   if (r.status !== 0) return undefined; // no PR for this branch yet
   try { const pr = JSON.parse(r.stdout); return pr.state === 'OPEN' ? pr.url : undefined; } catch { return undefined; }

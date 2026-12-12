@@ -140,10 +140,13 @@ Every stop that needs a person (design `human_required`, Gate 2 needing a human,
 | `gates.pr.human_required` | false | A human Gate 2 decision at every tier (`human_after_agent` applies above low tier only) |
 | `notify.command` | "" | See above |
 | `agents.inherit_user_settings` | false | `true` lets spawned sessions load your user settings and MCP servers (for example for a custom API endpoint) |
-| `agents.max_budget_usd.<role>` | generator 5, evaluator 3, judge 3, design 8, plan 2, approver 3, gate 3, review 6, wiki 1, dream 5 | Spend cap in USD for one `claude` call. A call that hits it is reported and not retried |
+| `agents.max_budget_usd.<role>` | generator 5, evaluator 3, judge 3, design 8, plan 2, approver 3, gate 3, review 6, wiki 1, dream 5, handoff_scorer 1 | Spend cap in USD for one `claude` call. A call that hits it is reported and not retried |
 | `sensors.autofix` | [] | List of `{ glob, cmd }`; `{files}` in `cmd` is replaced by the changed files that match `glob` |
 | `inner.stop_blocks` | 2 | Times a generator session is sent back to fix failing cheap checks (0-5; 0 turns the stop hook off) |
+| `scoring.handoff_enabled` | false | Opt in to advisory scoring of one review-ready handoff in ten (chosen by hashing the run ID). A Sonnet scorer (`models.handoff_scorer`, rubric `skills/handoff-rubric`) reads only bounded, redacted handoff evidence and answers `sufficient` or `insufficient` citing audit event IDs. A valid `insufficient` answer becomes one cited `handoff_quality` lesson in `reflect`; malformed output, unknown citations, errors and budget stops are audited as unavailable. The score never changes the result, approval or CI |
+| `scoring.timeout_s` | 300 | Longest the handoff scorer may run; a slower call is killed and audited as unavailable (`scorer timed out`). The handoff is unaffected |
 | `ci.max_rounds` | 2 | Distinct red commit SHAs per run. At 2, the first gets a repair task and the second stops for a human |
+| `ci.required_checks` | [] | Check names that must each succeed on the PR head for `--handoff pr` (required there, ignored otherwise) |
 | `ci.timeout_s` | 1800 | Longest wait for checks to finish |
 | `ci.appear_s` | 120 | Longest wait for any check to appear |
 | `ci.poll_s` | 15 | Seconds between reads of the checks |
@@ -185,6 +188,19 @@ When the repo has a git remote, each PR create or update is followed by a wait f
 Green means every check on the head passed, every GitHub Actions run for the head has completed successfully, and that was read twice in a row; checks still registering read as pending. "A workflow runs on pushes or pull requests" counts only triggers that fire for the run branch: a `push` trigger whose `branches` or `branches-ignore` filter excludes `daylight/run-*`, or that only lists tags, does not count. A `paths` filter is not judged, so such a workflow still counts. `ci.poll_s` below 1 second is raised to 1 second.
 
 The merge itself (also from `daylight approve pr`) refuses unless the checks are green for the head, or there are none and no such workflow. There is no override: to merge a red PR, do it on GitHub. Without a git remote the CI step is skipped and recorded in the audit log (`x_ci` state `skipped`, detail `no remote`); the PR body then says nothing about CI.
+
+### Review-ready handoff (opt-in)
+
+`daylight benchmark run --suite <file> --out <dir>` runs a commit-pinned matrix (cases x two variants x `repetitions`) and writes `comparison.json` and `comparison.md`; `daylight dream run --benchmark-report <comparison.json>` attaches the validated summary to the dream PR. Each case's `successDescription` (`text`, `acceptanceChecks`, `requiredChecks`) must be encoded in the saved acceptance checks and required CI. The pilot repository's workflows must run for pull requests to `bench/**`, and runs under `DAYLIGHT_CLAUDE` or `DAYLIGHT_GH` stubs are labelled stubbed and never declare a winner.
+
+`daylight run <input> --handoff pr` stops at a pull request a maintainer can merge on GitHub; the default workflow still merges and deploys. The mode is saved in run state: `--resume` inherits it, a conflicting `--handoff` fails, and older checkpoints are delivery runs. It needs a git remote and a nonempty `ci.required_checks`; both are checked before any paid work. Work that needs a human at design still pauses there.
+
+- Local checks and Gate 2 evidence resolve blocking findings before a head is published. Gate 2 is evaluated with only the tier-driven human requirement excluded (GitHub branch protection supplies it); `gates.pr.human_required` and a degraded-evaluator-only approval still block.
+- Each named check must succeed on the PR head on two consecutive reads. Pending, missing, skipped, neutral, or any non-success duplicate-named check fails it; unrelated red checks are ignored. This is stricter than `ci.ts` and GitHub, so pilot required checks must have no path filters, and every workflow must trigger on pull requests to the run's base branch.
+- The first red head gets one automated repair (`ci.max_rounds: 1` means none); the second red head stops the run.
+- `approve pr` is refused (also with `--force`), as is `gate decide pr`. `reject pr --feedback "..."` is the only in-run exit from an escalated or rejected PR gate: it records the rejection and resumes into a fix round, and neither merges nor deploys.
+- Success returns `stage: "review-ready"` (exit 0) and writes `.daylight/handoff.json`: `run`, `prUrl`, `baseSha`, `headSha`, `requiredChecks` and `evidence` (audit event IDs under `tests`, `trace`, `judge`, `codeReview`, `securityReview`, `ci`), plus one `x_review_ready` audit event per verified head.
+- `--resume` rechecks that the PR is open and its head and required checks still match; a failure records `x_handoff_withdrawn` and removes the file. A changed head, or a base branch that has moved since the run started, is verified again (a PR this run opened that has since closed stops the run for a human instead of opening a second one). A head that was withdrawn and later verified green again gets a second `x_review_ready` event, so a withdrawal is never followed by silence.
 
 `.github/workflows/**` is always a protected path, whatever `daylight.yaml` says: the generator cannot change a workflow to make it pass.
 

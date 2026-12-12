@@ -1,15 +1,16 @@
 ---
 description: Run the Daylight factory on a PRD, GitHub issue or task file (PRD to reviewed PR to Docker deployment).
-argument-hint: "<prd.md | issue-url | task-file> [--agents] [--base <branch>] [--resume] [--help]"
+argument-hint: "<prd.md | issue-url | task-file> [--agents] [--base <branch>] [--resume] [--handoff pr] [--help]"
 ---
 If $ARGUMENTS contains `--help` (or is empty), print this usage and stop:
 
 ```
-/daylight:run <work-item> [--agents] [--base <branch>] [--resume] [--stop-after <phase>] [--design-from <dir>] [--plan-from <file>]
+/daylight:run <work-item> [--agents] [--base <branch>] [--resume] [--handoff pr] [--stop-after <phase>] [--design-from <dir>] [--plan-from <file>]
   work-item   PRD file (must contain a Non-functional requirements section), GitHub issue URL, or scheduled task file
   --agents    0-gate mode (design and PR approved by agent approvers); omit it for 2 human gates
   --base      start from this local branch
   --resume    continue from the recorded base and last checkpoint
+  --handoff   pr: stop at a review-ready PR (stage review-ready, .daylight/handoff.json) instead of merging and deploying; needs a remote and ci.required_checks
 Phases: triage -> ingest (brownfield) -> design -> Gate 1 -> plan -> inner loop -> sensors -> judge -> PR -> Gate 2 -> deploy -> wiki -> reflect
 Config: daylight.yaml (see `daylight config --resolved`). Setup check: `daylight doctor`. Vibe mode: `/daylight:mode`.
 ```

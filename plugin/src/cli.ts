@@ -90,11 +90,12 @@ if (cmd === 'config') {
   const [sub, name = 'design'] = cmd === 'gate' ? rest : ['verify'];
   let err: string | null = null;
   if (sub === 'verify' && name === 'pr') err = g.verifyPr(cwd, opt('head')!);
-  else if (sub === 'satisfied') { const r = g.prSatisfied(cwd, cfg, opt('tier') as any, opt('head')!); console.log(JSON.stringify(r)); if (!r.ok) process.exit(1); }
+  else if (sub === 'satisfied') { const r = g.prSatisfied(cwd, cfg, opt('tier') as any, opt('head')!, flag('handoff')); console.log(JSON.stringify(r)); if (!r.ok) process.exit(1); }
   else if (cmd === 'inner-start' || sub === 'verify') err = g.verifyGate(cwd, 'design', dir);
   else if (sub === 'request') g.request(cwd, name);
   else if (sub === 'present') console.log(g.present(dir));
   else if (sub === 'context') console.log(g.context(cwd, name));
+  else if (sub === 'decide' && name === 'pr' && g.handoffMode(cwd)) err = 'gate decide pr is refused in a review-ready handoff run: merge on GitHub, or run: daylight reject pr --feedback "..."';
   else if (sub === 'decide') err = g.decide(cwd, name, { decision: opt('decision')!, source: opt('source') ?? 'human', feedback: opt('feedback'), dir, cap: cfg.retries.design, head: opt('head'), degraded: flag('degraded') });
   else if (sub === 'agent') err = g.agentDecide(cwd, name, dir, cfg);
   if (err) fail(err);
@@ -207,11 +208,15 @@ if (cmd === 'config') {
 } else if (cmd === 'dream') {
   const D = await import('./dream.ts'); const { resolveConfig } = await import('./config.ts'); const cfg = resolveConfig(process.cwd());
   if (rest[0] === 'schedule') { const line = D.scheduleEntry(process.cwd(), cfg, opt('repo') ?? process.cwd()); console.log(line); if (flag('crontab')) { const { spawnSync } = await import('node:child_process'); spawnSync('bash', ['-c', '(crontab -l 2>/dev/null; echo ' + JSON.stringify(line) + ') | crontab -']); } }
-  else { const r = await D.dreamRun(process.cwd(), cfg, { repo: opt('repo')!, targetDir: opt('target-dir') ?? 'plugin', base: opt('base') ?? 'main' }); if (r.failed) fail(r.msg); console.log(r.msg); }
+  else { const r = await D.dreamRun(process.cwd(), cfg, { repo: opt('repo')!, targetDir: opt('target-dir') ?? 'plugin', base: opt('base') ?? 'main', benchmarkReport: opt('benchmark-report') }); if (r.failed) fail(r.msg); console.log(r.msg); }
 } else if (cmd === 'replay') {
-  const { replay } = await import('./replay.ts'); console.log(replay(opt('cases')!, Number(opt('n') ?? 3), opt('configs')!.split(',')));
+  const { replayDetailed } = await import('./replay.ts'); const r = replayDetailed(opt('cases')!, Number(opt('n') ?? 3), opt('configs')!.split(',')); console.log(r.table); if (!r.ok) process.exitCode = 1; // any failed case (or no cases) fails the command
 } else if (cmd === 'definition' && rest[0] === 'diff') {
   const { definitionDiff } = await import('./definition.ts'); console.log(definitionDiff(process.cwd(), rest[1], rest[2]));
+} else if (cmd === 'benchmark' && rest[0] === 'run') {
+  if (!opt('suite') || !opt('out')) fail('usage: daylight benchmark run --suite <file> --out <directory>');
+  const { benchmarkRun } = await import('./factory-benchmark.ts');
+  try { const r = await benchmarkRun(opt('suite')!, opt('out')!); console.log('wrote comparison.json and comparison.md to ' + opt('out') + ' (' + r.scheduled + ' trials, winner: ' + (r.winner.name ?? 'none') + ')'); } catch (e) { fail((e as Error).message); }
 } else if (cmd === 'benchmark' && rest[0] === 'compare') {
   const B = await import('./benchmark.ts'); console.log(B.compare(B.fromTranscript(opt('on')!, opt('start')!, opt('end')!), B.fromP(opt('off')!)));
 } else if (cmd === 'mode') {
@@ -232,10 +237,11 @@ if (cmd === 'config') {
   const { git } = await import('./worktree.ts'); const branch = git(process.cwd(), ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
   if (!rest[0] || rest[0].startsWith('--')) fail('usage: daylight run <prd.md|GitHub issue URL> [--resume]');
   const fallback = branch.startsWith('daylight/run-') ? git(process.cwd(), ['symbolic-ref', 'refs/remotes/origin/HEAD']).stdout.trim().replace('origin/', '') || 'main' : branch;
+  const handoff = opt('handoff'); if (handoff !== undefined && handoff !== 'pr' && handoff !== 'delivery') fail('--handoff takes pr or delivery');
   const base = opt('base') ?? fallback, runRef = 'daylight/run-' + runId();
   const configRef = flag('resume') && git(process.cwd(), ['show-ref', '--verify', '--quiet', 'refs/heads/' + runRef]).status === 0 ? runRef : base;
   const cfg = resolveConfig(process.cwd(), { config: opt('config'), base: configRef === branch ? undefined : configRef });
-  const r = await runPipeline(process.cwd(), rest[0], cfg, { base, baseExplicit: opt('base') !== undefined, agents: flag('agents'), resume: flag('resume'), stopAfter: opt('stop-after'), designFrom: opt('design-from'), planFrom: opt('plan-from') });
+  const r = await runPipeline(process.cwd(), rest[0], cfg, { base, baseExplicit: opt('base') !== undefined, agents: flag('agents'), resume: flag('resume'), stopAfter: opt('stop-after'), designFrom: opt('design-from'), planFrom: opt('plan-from'), handoff: handoff as 'pr' | 'delivery' | undefined });
   const out = opt('summary-out'); if (out) { const { readdirSync, existsSync } = await import('node:fs'); writeFileSync(out, JSON.stringify(summarize(auditFile(process.cwd(), runId()), { run: runId(), command: 'daylight run ' + rest[0] + (flag('agents') ? ' --agents' : ''), prd: rest[0], design: existsSync('docs/design') ? readdirSync('docs/design').filter((n) => !n.startsWith('.')) : [], result: r }), null, 2)); }
   console.log(JSON.stringify(r)); process.exit(r.ok ? 0 : 1);
 } else if (cmd === 'approve' || cmd === 'reject') {

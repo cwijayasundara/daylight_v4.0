@@ -82,6 +82,8 @@ export function humanDesignApproved(cwd: string, dir: string): boolean {
   const v = get(cwd, 'design'), now = hashes(dir);
   return v.status === 'approved' && ARTEFACTS.every((f) => now[f] === v.hashes?.[f]) && humanApprove((v.decisions ?? []).at(-1));
 }
+/** The run was started with --handoff pr (recorded in run state). */
+export const handoffMode = (cwd: string): boolean => { try { return JSON.parse(readFileSync(join(cwd, '.daylight/run-state.json'), 'utf8')).handoff === 'pr'; } catch { return false; } };
 /** Gate 2 subject is the PR head SHA: a new commit re-opens the gate (AC-67). */
 export function verifyPr(cwd: string, head: string): string | null {
   const v = get(cwd, 'pr');
@@ -90,13 +92,13 @@ export function verifyPr(cwd: string, head: string): string | null {
   return null;
 }
 /** Is Gate 2 satisfied for this head under the tier policy? Agent approvals never satisfy a human requirement; degraded ones never stand alone. */
-export function prSatisfied(cwd: string, cfg: any, tier: 'low' | 'medium' | 'high', head: string) {
+export function prSatisfied(cwd: string, cfg: any, tier: 'low' | 'medium' | 'high', head: string, handoff = false) {
   const v = get(cwd, 'pr'), missing: string[] = [];
   if (v.status !== 'approved') missing.push('Gate 2 is ' + v.status + ' (no recorded approval)');
   else if (v.head !== head) missing.push('approval is for head ' + v.head + ' but the PR head is ' + head);
   const ds = (v.decisions ?? []).filter((d) => d.head === head && d.decision !== 'reject');
   const onlyDegraded = ds.length > 0 && ds.every((d) => d.degraded);
-  const policy = gatePolicy(tier, cfg, onlyDegraded);
+  const policy = gatePolicy(handoff ? 'low' : tier, cfg, onlyDegraded); // handoff: GitHub supplies the tier-driven human approval; config and degraded requirements stay
   if (policy.human_required && !ds.some((d) => d.source === 'human' && !d.degraded)) missing.push('a human decision is required: ' + policy.reason);
   return { ok: !missing.length, missing, policy };
 }

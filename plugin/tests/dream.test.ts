@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cli, tmp, put, events, MIN_YAML, CM_VAR } from './helpers.ts';
+import { buildReport } from '../src/factory-benchmark.ts';
 
 const sh = (d: string, c: string) => spawnSync('bash', ['-c', c], { cwd: d, encoding: 'utf8' });
 const env = { DAYLIGHT_RUN: 'r1' };
@@ -43,9 +44,26 @@ function dreamSetup() {
   const claude = put(d, '../claude-' + Math.random().toString(36).slice(2), "#!/bin/bash\nenv | grep -c '" + CM_VAR + "' > " + d + "/cm-count.txt\ncat <<'EOF'\n" + JSON.stringify({ result: JSON.stringify(PROPOSALS), total_cost_usd: 0.05 }) + "\nEOF\n");
   chmodSync(claude, 0o755);
   const gh = stubGh(d);
-  const run = () => cli(['dream', 'run', '--repo', repo, '--target-dir', 'plugin', '--base', 'main'], { cwd: d, env: { ...env, DAYLIGHT_CLAUDE: claude, DAYLIGHT_GH: gh.p, CLAUDE_PLUGIN_ROOT: installed, [CM_VAR]: '1' } });
+  const run = (extra: string[] = []) => cli(['dream', 'run', '--repo', repo, '--target-dir', 'plugin', '--base', 'main', ...extra], { cwd: d, env: { ...env, DAYLIGHT_CLAUDE: claude, DAYLIGHT_GH: gh.p, CLAUDE_PLUGIN_ROOT: installed, [CM_VAR]: '1' } });
   return { d, repo, installed, run, gh, claude };
 }
+
+const reportFor = (d: string) => {
+  const v = (name: string) => ({ name, digest: 'd-' + name, models: { generator: 'm' } }), c = (id: string) => ({ id, baseSha: 'a'.repeat(40) });
+  const tr = (variant: string, n: number, ready: boolean): any => ({ case: 'c' + n, variant, rep: 1, branch: 'b', baseSha: 'a'.repeat(40), status: 'measured', reviewReady: ready, seconds: 5, costUsd: 0.5, unpricedCalls: 0, metered: true, touchpoints: 0, runner: 'r' });
+  const s: any = { name: 'pilot', repetitions: 1, cases: [c('c1'), c('c2'), c('c3')], variants: [v('plain'), v('tuned')], diff: { key: 'retries.task', values: [3, 2] } };
+  const rep = buildReport(s, [1, 2, 3].flatMap((n) => [tr('plain', n, n === 1), tr('tuned', n, true)]), 6, { revision: 'abc' });
+  return put(d, 'comparison.json', JSON.stringify(rep));
+};
+test('dream attaches a validated benchmark comparison to the PR body; an invalid report stops before any proposal', () => {
+  const s = dreamSetup(); const f = reportFor(s.d);
+  assert.equal(s.run(['--benchmark-report', f]).code, 0);
+  const body = readFileSync(s.gh.out + '.body', 'utf8');
+  for (const t of ['Baseline plain (1/3 review-ready)', 'candidate tuned (3/3 review-ready)', 'retries.task', 'baseline 3, candidate 2', 'live run', 'cost per success']) assert.ok(body.includes(t), t);
+  const t2 = dreamSetup(); const bad = put(t2.d, 'bad.json', JSON.stringify({ version: 1 }));
+  const r = t2.run(['--benchmark-report', bad]); assert.equal(r.code, 1); assert.match(r.err, /benchmark report invalid/); assert.ok(!existsSync(t2.gh.out));
+  const plain = dreamSetup(); plain.run(); assert.ok(!readFileSync(plain.gh.out + '.body', 'utf8').includes('Benchmark evidence'));
+});
 test('AC-81 / AC-84 proposals touch only allowlisted paths; others are dropped and logged', () => {
   const s = dreamSetup(); const r = s.run(); assert.equal(r.code, 0, r.err);
   const br = sh(s.repo, 'git branch --list "dream/*"').stdout.trim().replace('* ', '');

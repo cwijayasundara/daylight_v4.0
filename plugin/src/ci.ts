@@ -37,13 +37,26 @@ function confirmRuns(cwd: string, head: string): { state: 'green' | 'red' | 'pen
   return failed.length ? { state: 'red', failed, detail: 'failed: ' + failed.map((x) => x.name).join(', ') } : { state: 'green', failed: [], detail: 'checks are green' };
 }
 
-export function readChecks(cwd: string, branch: string, head: string): { state: Rollup | 'error'; failed: Check[]; detail: string } {
+const NOT_RUN = ['SKIPPED', 'NEUTRAL'];
+/** Required checks, matched by name: only a success passes, and every same-named check must. Unrelated checks are ignored; skipped or neutral is a stop, not a failure to repair. */
+function requiredState(rollup: any[], names: string[]): { state: 'green' | 'red' | 'pending' | 'missing'; failed: Check[]; detail: string; absent?: string[] } {
+  const mine = rollup.filter((c) => names.includes(toCheck(c).name)), absent = names.filter((n) => !mine.some((c) => toCheck(c).name === n));
+  const failed = mine.filter((c) => !unfinished(c) && !passed(c) && !NOT_RUN.includes(c.conclusion)).map(toCheck);
+  const idle = mine.filter((c) => !unfinished(c) && NOT_RUN.includes(c.conclusion)).map(toCheck);
+  if (failed.length) return { state: 'red', failed, detail: 'failed: ' + failed.map((c) => c.name).join(', ') };
+  if (absent.length || mine.some(unfinished)) return { state: 'pending', failed: [], absent, detail: absent.length ? 'required checks not reported yet: ' + absent.join(', ') : 'required checks are pending' };
+  if (idle.length) return { state: 'missing', failed: idle, detail: 'required checks must succeed, but ' + idle.map((c) => c.name).join(', ') + ' concluded skipped or neutral' };
+  return { state: 'green', failed: [], detail: 'required checks are green' };
+}
+
+export function readChecks(cwd: string, branch: string, head: string, required: string[] = []): { state: Rollup | 'error' | 'missing'; failed: Check[]; detail: string; absent?: string[] } {
   const r = gh(cwd, ['pr', 'view', branch, '--json', 'headRefOid,statusCheckRollup']);
   const error = (why: string) => ({ state: 'error' as const, failed: [], detail: 'could not read the checks: ' + why });
   if (r.status !== 0) return error((r.stderr || r.error?.message || 'gh exited ' + r.status).trim());
   let pr: any;
   try { pr = JSON.parse(r.stdout); } catch { return error('gh did not print JSON'); }
   if (pr?.headRefOid !== head) return { state: 'pending', failed: [], detail: 'the PR head is ' + String(pr?.headRefOid).slice(0, 7) + ', not ' + head.slice(0, 7) + ' yet' };
+  if (required.length) return requiredState(pr.statusCheckRollup ?? [], required);
   const s = summarize(pr.statusCheckRollup ?? []);
   if (s.state === 'green') return confirmRuns(cwd, head);
   return { ...s, detail: s.failed.length ? 'failed: ' + s.failed.map((c) => c.name).join(', ') : 'checks are ' + s.state };
@@ -92,18 +105,19 @@ export function hasPrWorkflow(cwd: string, ref?: string, branch = RUN_BRANCH): b
 /** The wait between polls. A real gh is never busy-polled: poll_s below 1 is raised to 1 unless gh is a stub (DAYLIGHT_GH). */
 export const pollSeconds = (cfg: any): number => (process.env.DAYLIGHT_GH ? Number(cfg.ci.poll_s) : Math.max(1, Number(cfg.ci.poll_s) || 0));
 
-export async function waitForChecks(cwd: string, branch: string, head: string, cfg: any): Promise<{ state: 'green' | 'red' | 'skipped' | 'missing' | 'timeout' | 'error'; failed: Check[]; detail: string }> {
+export async function waitForChecks(cwd: string, branch: string, head: string, cfg: any, required: string[] = []): Promise<{ state: 'green' | 'red' | 'skipped' | 'missing' | 'timeout' | 'error'; failed: Check[]; detail: string }> {
   const { timeout_s, appear_s } = cfg.ci, poll_s = pollSeconds(cfg), start = Date.now();
   for (let failures = 0, greens = 0; ;) {
-    const r = readChecks(cwd, branch, head), waited = (Date.now() - start) / 1000;
+    const r = readChecks(cwd, branch, head, required), waited = (Date.now() - start) / 1000;
     failures = r.state === 'error' ? failures + 1 : 0;
     greens = r.state === 'green' ? greens + 1 : 0; // one green read can precede checks that have not registered yet
-    if ((r.state === 'green' && greens >= 2) || r.state === 'red' || (r.state === 'error' && failures >= MAX_READ_FAILURES)) return { ...r, state: r.state };
+    if ((r.state === 'green' && greens >= 2) || r.state === 'red' || r.state === 'missing' || (r.state === 'error' && failures >= MAX_READ_FAILURES)) return { ...r, state: r.state };
     if (r.state === 'none' && waited >= appear_s) {
       return hasPrWorkflow(cwd, head, branch)
         ? { state: 'missing', failed: [], detail: 'a workflow runs on pushes or pull requests, but no checks appeared within ' + appear_s + 's' }
         : { state: 'skipped', failed: [], detail: 'no checks and no workflow that runs on pushes or pull requests' };
     }
+    if (r.absent?.length && waited >= appear_s) return { state: 'missing', failed: [], detail: r.detail + ' within ' + appear_s + 's' };
     if (r.state !== 'error' && r.state !== 'green' && waited >= timeout_s) return { state: 'timeout', failed: r.failed, detail: 'checks not finished after ' + timeout_s + 's: ' + r.detail };
     await new Promise((done) => setTimeout(done, poll_s * 1000));
   }

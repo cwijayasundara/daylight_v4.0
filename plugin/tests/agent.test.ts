@@ -14,9 +14,9 @@ test('every role is isolated and budgeted', () => {
     const a = agentArgs(role, 'P', cfg);
     assert.deepEqual(a.slice(0, 2), ['-p', 'P']);
     assert.equal(a[a.indexOf('--setting-sources') + 1], 'project,local');
-    for (const flag of ['--strict-mcp-config', '--plugin-dir', '--tools', '--allowedTools', '--max-budget-usd']) assert.ok(a.includes(flag), role + ' ' + flag);
+    for (const flag of ['--strict-mcp-config', '--plugin-dir', '--tools', '--max-budget-usd']) assert.ok(a.includes(flag), role + ' ' + flag);
     assert.equal(a[a.indexOf('--tools') + 1], ROLE_TOOLS[role]);
-    assert.equal(a[a.indexOf('--allowedTools') + 1], ROLE_TOOLS[role]);
+    if (ROLE_TOOLS[role]) assert.equal(a[a.indexOf('--allowedTools') + 1], ROLE_TOOLS[role]); else assert.ok(!a.includes('--allowedTools'), role + ': a toolless role passes no allow-list');
     assert.equal(a[a.indexOf('--output-format') + 1], 'json');
   }
 });
@@ -24,10 +24,14 @@ test('roles carry the specified tools and default budgets', () => {
   const read = 'Read,Grep,Glob';
   assert.deepEqual(ROLE_TOOLS, {
     generator: 'Read,Write,Edit,Bash,Grep,Glob', design: 'Read,Write,Edit,Glob,Grep,Bash,WebFetch,WebSearch', plan: 'Read,Write,Edit,Glob,Grep,Bash',
-    evaluator: read, judge: read, approver: read, dream: read, gate: 'Read', wiki: 'Read', review: 'Read,Grep,Glob,Bash,Agent,Skill',
+    evaluator: read, judge: read, approver: read, dream: read, gate: 'Read', wiki: 'Read', handoff_scorer: '', review: 'Read,Grep,Glob,Bash,Agent,Skill',
   });
   assert.equal(cfg.agents.inherit_user_settings, false);
-  assert.deepEqual(cfg.agents.max_budget_usd, { generator: 5, evaluator: 3, judge: 3, design: 8, plan: 2, approver: 3, gate: 3, review: 6, wiki: 1, dream: 5 });
+  assert.deepEqual(cfg.agents.max_budget_usd, { generator: 5, evaluator: 3, judge: 3, design: 8, plan: 2, approver: 3, gate: 3, review: 6, wiki: 1, dream: 5, handoff_scorer: 1 });
+});
+test('the handoff scorer gets no tools: --tools "" is the claude CLI spelling of none', () => {
+  const a = agentArgs('handoff_scorer', 'P', cfg), i = a.indexOf('--tools');
+  assert.equal(a[i + 1], ''); assert.ok(a[i + 2].startsWith('--'), 'the empty value is its own argument, followed by the next flag');
 });
 test('model, effort and agent are passed only when given', () => {
   const bare = agentArgs('review', 'P', cfg);

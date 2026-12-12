@@ -1,5 +1,5 @@
 // Reuses: gate.decide/prSatisfied, pr.mergePr, deploy.deploy, reflect.reflect. Glue: one human command per gate that records the decision and finishes what the run was waiting for.
-import { existsSync, readFileSync, writeFileSync, openSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, openSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -38,6 +38,7 @@ function resumeRun(cwd: string, rs: any): string {
 }
 export async function approve(cwd: string, cfg: any, gate: 'design' | 'pr', o: { feedback?: string; resume?: boolean; force?: boolean } = {}): Promise<{ ok: boolean; steps: string[]; error?: string }> {
   const rs = bindRun(cwd), steps: string[] = [], dir = join(cwd, cfg.design_dir);
+  if (gate === 'pr' && rs.handoff === 'pr') return { ok: false, steps, error: 'this run is a review-ready handoff: approve pr is refused, including with --force. Merge on GitHub, or run: daylight reject pr --feedback "..."' };
   const holder = liveRunLock(cwd);
   if (holder) return { ok: false, steps, error: 'a run is in progress in this checkout (pid ' + holder + '); wait for it to stop' };
   const prHead = gate === 'pr' ? git(cwd, ['rev-parse', 'daylight/run-' + rs.run]).stdout.trim() : undefined;
@@ -94,5 +95,7 @@ export async function reject(cwd: string, cfg: any, gate: 'design' | 'pr', o: { 
   const head = gate === 'pr' ? git(cwd, ['rev-parse', 'daylight/run-' + rs.run]).stdout.trim() : undefined;
   const err = decide(cwd, gate, { decision: 'reject', source: 'human', feedback: o.feedback, dir, cap: Number.MAX_SAFE_INTEGER, head });
   if (err) return { ok: false, error: err };
+  const ho = join(cwd, '.daylight/handoff.json');
+  if (gate === 'pr' && rs.handoff === 'pr' && existsSync(ho)) { unlinkSync(ho); append(auditFile(cwd), { kind: 'x_handoff_withdrawn', phase: 'handoff', reason: 'a person rejected the pull request head' }); } // a published handoff is only true while no one has rejected it
   return { ok: true, steps: ['decide: ' + gate + ' rejected', ...(o.resume !== false && rs.prd ? [resumeRun(cwd, rs)] : [])] };
 }

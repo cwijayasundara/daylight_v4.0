@@ -3,14 +3,14 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN = join(dirname(fileURLToPath(import.meta.url)), '..');
-export type Role = 'generator' | 'evaluator' | 'judge' | 'design' | 'plan' | 'approver' | 'gate' | 'review' | 'wiki' | 'dream';
+export type Role = 'generator' | 'evaluator' | 'judge' | 'design' | 'plan' | 'approver' | 'gate' | 'review' | 'wiki' | 'dream' | 'handoff_scorer';
 const READ = 'Read,Grep,Glob';
 export const ROLE_TOOLS: Record<Role, string> = {
   generator: 'Read,Write,Edit,Bash,Grep,Glob',
   design: 'Read,Write,Edit,Glob,Grep,Bash,WebFetch,WebSearch',
   plan: 'Read,Write,Edit,Glob,Grep,Bash',
   evaluator: READ, judge: READ, approver: READ, dream: READ,
-  gate: 'Read', wiki: 'Read',
+  gate: 'Read', wiki: 'Read', handoff_scorer: '', // '' is claude's "--tools" spelling of none: the scorer only reads the evidence in its prompt
   review: 'Read,Grep,Glob,Bash,Agent,Skill', // /code-review uses subagents and skills
 };
 
@@ -19,7 +19,7 @@ export function agentArgs(role: Role, prompt: string, cfg: any, o: { model?: str
   const opt = (flag: string, v?: string) => (v ? [flag, v] : []);
   return ['-p', prompt, ...opt('--agent', o.agent), ...opt('--model', o.model), ...opt('--effort', o.effort),
     ...(cfg.agents.inherit_user_settings ? [] : ['--setting-sources', 'project,local', '--strict-mcp-config']),
-    '--plugin-dir', PLUGIN, '--output-format', 'json', '--tools', ROLE_TOOLS[role], '--allowedTools', ROLE_TOOLS[role],
+    '--plugin-dir', PLUGIN, '--output-format', 'json', '--tools', ROLE_TOOLS[role], ...opt('--allowedTools', ROLE_TOOLS[role]),
     '--max-budget-usd', String(cfg.agents.max_budget_usd[role])];
 }
 

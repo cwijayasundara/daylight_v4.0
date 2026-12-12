@@ -31,13 +31,14 @@ export const seedEscalation = (cwd: string, id: string): string => {
 };
 export const clearEscalation = (cwd: string, id: string) => rmSync(join(cwd, '.daylight/escalations', id + '.md'), { force: true });
 
-export const claude = (args: string[], cwd: string, env: Record<string, string> = {}) => new Promise<{ code: number; stdout: string; stderr: string }>((res) => {
+export const claude = (args: string[], cwd: string, env: Record<string, string> = {}, timeoutMs?: number) => new Promise<{ code: number; stdout: string; stderr: string; timedOut?: true }>((res) => {
   const e = { ...process.env, ...env };
   delete e[['CLAUDE_CODE', 'EXPERIMENTAL', 'CODE_MODE'].join('_')]; // every spawned claude -p is headless: Code Mode does not exist there (ADR-003)
   const c = spawn(process.env.DAYLIGHT_CLAUDE || 'claude', args, { cwd, env: e });
   let stdout = '', stderr = '';
   c.stdout.on('data', (d) => (stdout += d)); c.stderr.on('data', (d) => (stderr += d));
-  c.on('close', (code) => res({ code: code ?? -1, stdout, stderr }));
+  const timer = timeoutMs ? setTimeout(() => { c.kill('SIGKILL'); res({ code: -1, stdout, stderr, timedOut: true }); }, timeoutMs) : undefined; // a hung call is killed, not awaited
+  c.on('close', (code) => { clearTimeout(timer); res({ code: code ?? -1, stdout, stderr }); });
 });
 export const parseResult = (stdout: string) => { try { const j = JSON.parse(stdout); return { text: String(j.result ?? ''), usage: j.usage ?? null, cost: j.total_cost_usd ?? null }; } catch { return { text: stdout, usage: null, cost: null }; } };
 /** Usage fields for an x_usage event; a call whose result carries neither usage nor cost is flagged rather than counted as free. */
@@ -45,7 +46,7 @@ export const usageFields = (usage: unknown, cost: unknown) => (usage == null && 
 export const effortFor = (t: Task, attempt: number, cfg: any) => (t.risky || attempt >= 3 ? cfg.effort.generator_risky : t.size === 'small' ? cfg.effort.generator_small : cfg.effort.generator_default);
 
 export async function runTask(cwd: string, t: Task, cfg: any, opts: Opts = {}): Promise<'passed' | 'escalated'> {
-  const file = auditFile(cwd), phase = opts.phase ?? 'inner';
+  const file = auditFile(cwd), auditRoot = process.env.DAYLIGHT_AUDIT_ROOT || cwd, phase = opts.phase ?? 'inner';
   const wt = addWorktree(cwd, t.id);
   append(file, { kind: 'x_task_start', phase, task: t.id, base: wt.base });
   const specText = opts.spec && existsSync(opts.spec) ? readFileSync(opts.spec, 'utf8') : '', mode = taskMode(t, acModes(specText)), tdd = mode === 'tdd';
@@ -63,9 +64,9 @@ export async function runTask(cwd: string, t: Task, cfg: any, opts: Opts = {}): 
       tddInstruction(t, join(PLUGIN, 'src/cli.ts'), cfg.sensors.commands.tests ?? 'npm test', mode) + (t.docs ? docsInstruction() : '') + (t.feedback ? '\n\n## Review findings to fix\n' + t.feedback : '') + (n > 1 ? '\n\n## Changes so far\n' + git(wt.path, ['diff', '--stat', wt.base, 'HEAD']).stdout.trim().split('\n').slice(-40).join('\n') + '\nInspect them with: git diff ' + wt.base + ' (your worktree already holds them; read only the parts the feedback below concerns)' : '') + (n > 1 || feedback ? '\n\n## Cited feedback to fix\n' + feedback : '');
     append(file, { kind: 'x_context', phase, task: t.id, attempt: n, role: 'generator', tokens: Math.ceil(prompt.length / 4), chars: prompt.length, budget: cfg.context.budget_tokens, over_budget: Math.ceil(prompt.length / 4) > cfg.context.budget_tokens });
     append(file, { kind: 'x_dispatch', phase, task: t.id, attempt: n, role: 'generator', model: cfg.models.generator, effort });
-    rmSync(stopCounter(cwd, t.id, n), { force: true }); // a counter left by an earlier run must not use up this attempt's blocks
+    rmSync(stopCounter(auditRoot, t.id, n), { force: true }); // a counter left by an earlier run must not use up this attempt's blocks
     const stopContract: StopContract = { task: { id: t.id, paths: t.paths }, base: wt.base, editable, attempt: n, sensors: cfg.sensors, guard: cfg.guard ?? {}, blocks: cfg.inner?.stop_blocks ?? 2 };
-    const g = await claude(agentArgs('generator', prompt, cfg, { agent: 'daylight:generator', model: cfg.models.generator, effort }), wt.path, { DAYLIGHT_ROLE: 'generator', DAYLIGHT_RUN: process.env.DAYLIGHT_RUN ?? '', DAYLIGHT_AUDIT_ROOT: cwd, DAYLIGHT_ATTEMPT: String(n), DAYLIGHT_STOP_CONTRACT: JSON.stringify(stopContract) });
+    const g = await claude(agentArgs('generator', prompt, cfg, { agent: 'daylight:generator', model: cfg.models.generator, effort }), wt.path, { DAYLIGHT_ROLE: 'generator', DAYLIGHT_RUN: process.env.DAYLIGHT_RUN ?? '', DAYLIGHT_AUDIT_ROOT: auditRoot, DAYLIGHT_ATTEMPT: String(n), DAYLIGHT_STOP_CONTRACT: JSON.stringify(stopContract) });
     const gr = parseResult(g.stdout);
     append(file, { kind: 'x_usage', phase, task: t.id, role: 'generator', model: cfg.models.generator, ...usageFields(gr.usage, gr.cost) });
     const gf = agentFailure(g); // any other generator error still leaves partial work to grade
@@ -116,12 +117,12 @@ export async function runTask(cwd: string, t: Task, cfg: any, opts: Opts = {}): 
     const evalArgs = (m: string) => agentArgs('evaluator', ep, cfg, { agent: 'daylight:evaluator', model: m, effort: eEffort });
     const evaluate = async () => {
       let evalModel = cfg.models.evaluator, degraded = false;
-      let e = await claude(evalArgs(evalModel), wt.path, { DAYLIGHT_AUDIT_ROOT: cwd, DAYLIGHT_RUN: process.env.DAYLIGHT_RUN ?? '' });
+      let e = await claude(evalArgs(evalModel), wt.path, { DAYLIGHT_AUDIT_ROOT: auditRoot, DAYLIGHT_RUN: process.env.DAYLIGHT_RUN ?? '' });
       if (agentFailure(e)?.kind !== 'budget' && (e.code !== 0 || /usage limit|rate limit|overloaded|unavailable/i.test(e.stdout + e.stderr)) && cfg.models.evaluator_fallback !== evalModel) {
         degraded = true; // ADR-016: loud, bounded fallback; never silent
         append(file, { kind: 'degraded_evaluator', phase, task: t.id, from: evalModel, to: cfg.models.evaluator_fallback, reason: (e.stderr || e.stdout).slice(0, 120) });
         mkdirSync(join(cwd, '.daylight/state'), { recursive: true }); writeFileSync(join(cwd, '.daylight/state/degraded'), 'task ' + t.id + ' graded by ' + cfg.models.evaluator_fallback + '\n');
-        evalModel = cfg.models.evaluator_fallback; e = await claude(evalArgs(evalModel), wt.path, { DAYLIGHT_AUDIT_ROOT: cwd, DAYLIGHT_RUN: process.env.DAYLIGHT_RUN ?? '' });
+        evalModel = cfg.models.evaluator_fallback; e = await claude(evalArgs(evalModel), wt.path, { DAYLIGHT_AUDIT_ROOT: auditRoot, DAYLIGHT_RUN: process.env.DAYLIGHT_RUN ?? '' });
       }
       const er = parseResult(e.stdout);
       append(file, { kind: 'x_usage', phase, task: t.id, role: 'evaluator', model: evalModel, ...usageFields(er.usage, er.cost) });
