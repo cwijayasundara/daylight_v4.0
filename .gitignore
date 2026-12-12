@@ -4,3 +4,4 @@ node_modules
 .claude/settings.local.json
 unnamed.jpg
 docs/*.eml
+.DS_Store
