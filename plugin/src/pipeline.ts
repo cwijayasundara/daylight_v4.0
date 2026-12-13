@@ -12,6 +12,7 @@ import { fileWorkItem, isIssueUrl, normalize, type WorkItem } from './workitem.t
 import { triage } from './triage.ts';
 import { extractJson } from './lib/json.ts';
 import { gate2, findingFeedback, type Evidence } from './pr-decision.ts';
+import { repoSlug } from './github.ts';
 import { preflight } from './preflight.ts';
 import { prdCheck } from './design.ts';
 import { ingest } from './ingest.ts';
@@ -104,7 +105,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   let wi: WorkItem, content: string;
   try {
     if (issue) {
-      const origin = git(cwd, ['remote', 'get-url', 'origin']).stdout.trim().match(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i)?.[1];
+      const origin = repoSlug(cwd);
       if (origin && origin.toLowerCase() !== arg.split('/').slice(3, 5).join('/').toLowerCase()) throw new Error('the issue must belong to the target repository (' + origin + ')');
       wi = o.resume && oldRs.prd === arg && oldRs.issue ? oldRs.issue : normalize(arg, cwd);
       content = '# ' + wi.title + '\n\nSource: ' + arg + '\n\n' + wi.body + '\n';

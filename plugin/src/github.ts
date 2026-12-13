@@ -1,4 +1,4 @@
-// Reuses: the gh CLI (DAYLIGHT_GH overrides the binary for tests) and resolveConfig. Glue: one GitHub transport interface so every caller is runtime-agnostic.
+// Reuses: the gh CLI (`gh api` for REST; DAYLIGHT_GH overrides the binary for tests) and resolveConfig. Glue: one GitHub transport interface so every caller is runtime-agnostic.
 import { spawnSync } from 'node:child_process';
 import { resolveConfig } from './config.ts';
 
@@ -41,9 +41,73 @@ export function cliGitHub(cwd: string): GitHub {
   };
 }
 
-/** The transport for a runtime; omitted means the configured one. Cloud has no REST transport yet, so it uses the gh CLI until one is added. */
+const SLUG = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
+/** owner/name of the repository: the configured github.repo, else the origin remote when it is on GitHub. */
+export function repoSlug(cwd: string, configured?: string): string | undefined {
+  if (configured) return configured;
+  const r = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim().match(SLUG)?.[1] : undefined;
+}
+
+const up = (s: unknown) => (s == null ? null : String(s).toUpperCase());
+const NO_REPO = 'no GitHub repository: set github.repo in daylight.yaml';
+
+/** The GitHub REST API through `gh api` (no repository checkout or GraphQL needed). */
+export function restGitHub(cwd: string, repo?: string): GitHub {
+  const slug = repoSlug(cwd, repo);
+  const gh = (args: string[]) => spawnSync(process.env.DAYLIGHT_GH || 'gh', ['api', '-H', 'Accept: application/vnd.github+json', ...args], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  /** gh api prints the error body on stdout and a summary on stderr; prefer the API's own message. */
+  const why = (r: ReturnType<typeof gh>) => { try { const m = JSON.parse(r.stdout)?.message; if (m) return String(m); } catch { /* not JSON */ } return (r.stderr || r.error?.message || 'gh exited ' + r.status).trim(); };
+  const api = <T>(args: string[], pick: (out: string) => T): R<T> => {
+    const r = gh(args);
+    if (r.status !== 0) return fail(why(r));
+    try { return ok(pick(r.stdout)); } catch { return fail('gh api did not print the expected JSON'); }
+  };
+  const needRepo = <T>(fn: (s: string) => R<T>): R<T> => (slug ? fn(slug) : fail(NO_REPO));
+  const findPr = (branch: string): R<PrInfo | undefined> => needRepo((s) => api([`repos/${s}/pulls?head=${s.split('/')[0]}:${branch}&state=all&per_page=100`], (out) => {
+    const prs: any[] = JSON.parse(out);
+    const p = prs.find((x) => x.state === 'open') ?? [...prs].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
+    return p && { number: p.number, state: p.merged_at ? 'MERGED' : up(p.state) as PrInfo['state'], url: p.html_url, headSha: p.head?.sha ?? '' };
+  }));
+  /** Resolve the branch's PR, then act on it. */
+  const withPr = <T>(branch: string, fn: (s: string, p: PrInfo) => R<T>): R<T> => {
+    const f = findPr(branch);
+    if (!f.ok) return f;
+    return f.value ? fn(slug!, f.value) : fail('no pull request for branch ' + branch);
+  };
+  return {
+    findPr,
+    createPr: (o) => needRepo((s) => api(['--method', 'POST', `repos/${s}/pulls`, '-f', 'title=' + o.title, '-f', 'head=' + o.head, '-f', 'base=' + o.base, '-F', 'body=@' + o.bodyFile], (out) => ({ url: JSON.parse(out).html_url }))),
+    editPrBody: (branch, bodyFile) => withPr(branch, (s, p) => api(['--method', 'PATCH', `repos/${s}/pulls/${p.number}`, '-F', 'body=@' + bodyFile], () => undefined)),
+    mergePr: (branch, head) => withPr(branch, (s, p) => api(['--method', 'PUT', `repos/${s}/pulls/${p.number}/merge`, '-f', 'merge_method=squash', '-f', 'sha=' + head], () => undefined)),
+    checkRollup: (branch) => withPr(branch, (s, p) => {
+      const runs = api([`repos/${s}/commits/${p.headSha}/check-runs?per_page=100`], (out) => (JSON.parse(out).check_runs as any[]).map((c) => ({ __typename: 'CheckRun', name: c.name, status: up(c.status), conclusion: up(c.conclusion), detailsUrl: c.html_url })));
+      if (!runs.ok) return runs;
+      const sts = api([`repos/${s}/commits/${p.headSha}/status`], (out) => (JSON.parse(out).statuses as any[]).map((c) => ({ __typename: 'StatusContext', context: c.context, state: up(c.state), targetUrl: c.target_url })));
+      return sts.ok ? ok({ headSha: p.headSha, rollup: [...runs.value, ...sts.value] }) : sts;
+    }),
+    runsForCommit: (sha) => needRepo((s) => api([`repos/${s}/actions/runs?head_sha=${sha}&per_page=100`], (out) => (JSON.parse(out).workflow_runs as any[]).map((x) => ({ id: String(x.id), name: x.name, status: x.status, conclusion: x.conclusion ?? null, url: x.html_url, path: x.path, headBranch: x.head_branch })))),
+    failedLog: (runId) => needRepo((s) => {
+      const jobs = api([`repos/${s}/actions/runs/${runId}/jobs`], (out) => (JSON.parse(out).jobs as any[]).filter((j) => j.conclusion === 'failure').map((j) => j.id));
+      if (!jobs.ok) return jobs;
+      let log = '';
+      for (const id of jobs.value) {
+        const l = api([`repos/${s}/actions/jobs/${id}/logs`], (out) => out);
+        if (!l.ok) return l;
+        log += l.value;
+      }
+      return ok(log);
+    }),
+    issue: (url) => {
+      const m = url.match(/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)/);
+      return m ? api([`repos/${m[1]}/issues/${m[2]}`], (out) => { const i = JSON.parse(out); return { title: i.title, body: i.body ?? '', number: i.number, url: i.html_url }; }) : fail('not a GitHub issue URL: ' + url);
+    },
+  };
+}
+
+/** The transport for a runtime; omitted means the configured one. Cloud talks to the REST API. */
 export function github(cwd: string, runtime?: 'local' | 'cloud'): GitHub {
-  let rt = runtime;
-  if (!rt) { try { rt = resolveConfig(cwd).runtime ?? 'local'; } catch { rt = 'local'; } } // an unreadable config must not break a transport lookup
-  return rt === 'cloud' ? cliGitHub(cwd) : cliGitHub(cwd);
+  let rt = runtime, repo: string | undefined;
+  try { const cfg = resolveConfig(cwd); rt ??= cfg.runtime ?? 'local'; repo = cfg.github?.repo; } catch { rt ??= 'local'; } // an unreadable config must not break a transport lookup
+  return rt === 'cloud' ? restGitHub(cwd, repo) : cliGitHub(cwd);
 }
