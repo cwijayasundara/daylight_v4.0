@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parse } from 'yaml';
 import { git } from './worktree.ts';
+import { github } from './github.ts';
 
 export interface Check { name: string; url: string }
 type Rollup = 'green' | 'red' | 'pending' | 'none';
@@ -27,10 +28,9 @@ export function summarize(rollup: any[]): { state: Rollup; failed: Check[] } {
 const RUN_PASSED = ['success', 'neutral', 'skipped'];
 /** A green rollup can be read while a workflow is still registering its jobs (needs:): every Actions run for the head must also have completed. */
 function confirmRuns(cwd: string, head: string): { state: 'green' | 'red' | 'pending' | 'error'; failed: Check[]; detail: string } {
-  const r = gh(cwd, ['run', 'list', '--commit', head, '--json', 'status,conclusion,name,url']);
-  if (r.status !== 0) return { state: 'error', failed: [], detail: 'could not read the workflow runs: ' + (r.stderr || r.error?.message || 'gh exited ' + r.status).trim() };
-  let runs: any[];
-  try { runs = JSON.parse(r.stdout); if (!Array.isArray(runs)) throw new Error('not a list'); } catch { return { state: 'error', failed: [], detail: 'could not read the workflow runs: gh did not print a JSON list' }; }
+  const r = github(cwd).runsForCommit(head);
+  if (!r.ok) return { state: 'error', failed: [], detail: 'could not read the workflow runs: ' + r.error };
+  const runs = r.value;
   const lower = (x: unknown) => String(x ?? '').toLowerCase();
   if (runs.some((x) => lower(x.status) !== 'completed')) return { state: 'pending', failed: [], detail: 'checks are green so far, but a workflow run for the head has not finished' };
   const failed = runs.filter((x) => !RUN_PASSED.includes(lower(x.conclusion))).map((x) => ({ name: String(x.name ?? 'workflow run'), url: String(x.url ?? '') }));
@@ -50,14 +50,12 @@ function requiredState(rollup: any[], names: string[]): { state: 'green' | 'red'
 }
 
 export function readChecks(cwd: string, branch: string, head: string, required: string[] = []): { state: Rollup | 'error' | 'missing'; failed: Check[]; detail: string; absent?: string[] } {
-  const r = gh(cwd, ['pr', 'view', branch, '--json', 'headRefOid,statusCheckRollup']);
-  const error = (why: string) => ({ state: 'error' as const, failed: [], detail: 'could not read the checks: ' + why });
-  if (r.status !== 0) return error((r.stderr || r.error?.message || 'gh exited ' + r.status).trim());
-  let pr: any;
-  try { pr = JSON.parse(r.stdout); } catch { return error('gh did not print JSON'); }
-  if (pr?.headRefOid !== head) return { state: 'pending', failed: [], detail: 'the PR head is ' + String(pr?.headRefOid).slice(0, 7) + ', not ' + head.slice(0, 7) + ' yet' };
-  if (required.length) return requiredState(pr.statusCheckRollup ?? [], required);
-  const s = summarize(pr.statusCheckRollup ?? []);
+  const r = github(cwd).checkRollup(branch);
+  if (!r.ok) return { state: 'error', failed: [], detail: 'could not read the checks: ' + r.error };
+  const { headSha, rollup } = r.value;
+  if (headSha !== head) return { state: 'pending', failed: [], detail: 'the PR head is ' + String(headSha).slice(0, 7) + ', not ' + head.slice(0, 7) + ' yet' };
+  if (required.length) return requiredState(rollup, required);
+  const s = summarize(rollup);
   if (s.state === 'green') return confirmRuns(cwd, head);
   return { ...s, detail: s.failed.length ? 'failed: ' + s.failed.map((c) => c.name).join(', ') : 'checks are ' + s.state };
 }
@@ -130,8 +128,8 @@ export function failureLog(cwd: string, failed: Check[]): string {
     const title = '### ' + c.name + ' ' + c.url, id = c.url.match(/\/actions\/runs\/(\d+)(?:\/|$)/)?.[1];
     if (!id || seen.has(id)) return title;
     seen.add(id);
-    const r = gh(cwd, ['run', 'view', id, '--log-failed']);
-    if (r.status !== 0) return title;
-    return title + '\n' + r.stdout.trimEnd().split('\n').slice(-LOG_LINES).join('\n').slice(-LOG_CHARS);
+    const r = github(cwd).failedLog(id);
+    if (!r.ok) return title;
+    return title + '\n' + r.value.trimEnd().split('\n').slice(-LOG_LINES).join('\n').slice(-LOG_CHARS);
   }).join('\n');
 }

@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, mkdtem
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { github } from './github.ts';
 import { claude, parseResult, usageFields } from './loop.ts';
 import { git } from './worktree.ts';
 import { globRe } from './tiers.ts';
@@ -54,8 +54,8 @@ export async function dreamRun(cwd: string, cfg: any, o: { repo: string; targetD
   const body = '# Dream: proposed harness improvements\n\nProposals are never applied silently; this PR is the gate. Revert with the notes below.\n\n' +
     kept.map((p) => '## ' + p.path + '\n' + (p.content ?? p.replace ?? '') + '\n\nEvidence: ' + p.evidence!.join(', ') + '\nExpected effect: ' + p.expected_effect + '\nRevert: ' + p.revert + '\n').join('\n') + evidence;
   mkdirSync(join(cwd, '.daylight'), { recursive: true }); writeFileSync(join(cwd, '.daylight/dream-pr.md'), body);
-  const g = spawnSync(process.env.DAYLIGHT_GH || 'gh', ['pr', 'create', '--base', o.base, '--head', branch, '--title', 'Daylight dream: ' + kept.length + ' harness proposal(s)', '--body-file', join(cwd, '.daylight/dream-pr.md')], { cwd: o.repo, encoding: 'utf8' });
-  return { msg: g.status === 0 ? 'PR opened: ' + g.stdout.trim() + ' (branch ' + branch + ')' : 'branch ' + branch + ' created; PR body at .daylight/dream-pr.md (gh: ' + g.stderr.trim().slice(0, 120) + ')', branch };
+  const g = github(o.repo).createPr({ base: o.base, head: branch, title: 'Daylight dream: ' + kept.length + ' harness proposal(s)', bodyFile: join(cwd, '.daylight/dream-pr.md') });
+  return { msg: g.ok ? 'PR opened: ' + g.value.url + ' (branch ' + branch + ')' : 'branch ' + branch + ' created; PR body at .daylight/dream-pr.md (gh: ' + g.error.trim().slice(0, 120) + ')', branch };
 }
 export function scheduleEntry(cwd: string, cfg: any, repo: string) {
   const cli = join(dirname(fileURLToPath(import.meta.url)), 'cli.ts');
