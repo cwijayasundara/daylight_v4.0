@@ -76,7 +76,8 @@ export async function initRepo(cwd: string, cfg: any, o: { stack?: string; gates
     const r = await ingest(cwd, cfg, {});
     if (r.code === 0) { await ingest(cwd, cfg, { accept: true }); created.push('daylight.yaml (from ingest)'); }
   }
-  if (!existsSync(join(cwd, 'daylight.yaml'))) {
+  const fresh = !existsSync(join(cwd, 'daylight.yaml'));
+  if (fresh) {
     const doc = {
       gates: { design: { approver: zero ? 'agent' : 'human' }, pr: { approver: 'agent', human_after_agent: !zero } },
       ...(zero ? { tiers: { use_defaults: false } } : {}),
@@ -87,6 +88,7 @@ export async function initRepo(cwd: string, cfg: any, o: { stack?: string; gates
     writeFileSync(join(cwd, 'daylight.yaml'), stringify(doc));
     created.push('daylight.yaml (' + stack + ', ' + (zero ? '0-gate' : '2-gate') + ')');
   }
+  if (!fresh && o.runtime) created.push('runtime not applied: daylight.yaml already exists -> set runtime: ' + o.runtime + (o.runtime === 'cloud' ? ' and deploy.target: remote' : '') + ' in it yourself');
   if (!existsSync(join(cwd, 'prd.md'))) {
     writeFileSync(join(cwd, 'prd.md'), '# Feature PRD (' + s.lang + ')\n\n## Requirements\n- Describe the behaviour, endpoints, and Docker/smoke requirements here.\n\n## Non-functional requirements\n- ' + s.lang + ' with automated tests.\n- Container passes health check and smoke script exits 0.\n');
     created.push('prd.md');
