@@ -19,6 +19,8 @@ echo "claude:  $(ver "$CLAUDE")"
 echo "node:    $(ver node)"
 echo "git:     $(ver git)"
 echo "docker:  $(ver docker); daemon $(docker info >/dev/null 2>&1 && echo up || echo down)"
+echo "remote url: $(git remote get-url origin 2>/dev/null | sed -E 's#//[^/@]*@#//[redacted]@#' || true)"
+gh api user --jq .login >/dev/null 2>&1; echo "gh api user: exit $?"
 echo "auth-related env names: $(env | cut -d= -f1 | grep -E '^(ANTHROPIC|CLAUDE)' | sort | tr '\n' ' ')"
 
 # throwaway plugin: one agent, one PreToolUse hook that leaves a mark

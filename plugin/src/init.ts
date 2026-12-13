@@ -56,7 +56,7 @@ function scaffoldCi(cwd: string, language: string, github?: boolean): string | u
   return CI_FILE;
 }
 
-export async function initRepo(cwd: string, cfg: any, o: { stack?: string; gates?: string; github?: boolean } = {}) {
+export async function initRepo(cwd: string, cfg: any, o: { stack?: string; gates?: string; github?: boolean; visibility?: 'public' | 'private'; runtime?: 'local' | 'cloud' } = {}) {
   const created: string[] = [];
   if (!existsSync(join(cwd, '.git'))) { git(cwd, ['init', '-q', '-b', 'main']); created.push('.git (main)'); }
   const gi = join(cwd, '.gitignore');
@@ -80,7 +80,8 @@ export async function initRepo(cwd: string, cfg: any, o: { stack?: string; gates
     const doc = {
       gates: { design: { approver: zero ? 'agent' : 'human' }, pr: { approver: 'agent', human_after_agent: !zero } },
       ...(zero ? { tiers: { use_defaults: false } } : {}),
-      deploy: { target: 'local', smoke_command: s.smoke },
+      ...(o.runtime === 'cloud' ? { runtime: 'cloud' } : {}),
+      deploy: { target: o.runtime === 'cloud' ? 'remote' : 'local', smoke_command: s.smoke },
       sensors: { required: ['tests', 'secrets'], commands: { tests: s.tests } },
     };
     writeFileSync(join(cwd, 'daylight.yaml'), stringify(doc));
@@ -90,9 +91,10 @@ export async function initRepo(cwd: string, cfg: any, o: { stack?: string; gates
     writeFileSync(join(cwd, 'prd.md'), '# Feature PRD (' + s.lang + ')\n\n## Requirements\n- Describe the behaviour, endpoints, and Docker/smoke requirements here.\n\n## Non-functional requirements\n- ' + s.lang + ' with automated tests.\n- Container passes health check and smoke script exits 0.\n');
     created.push('prd.md');
   }
+  const vis = o.visibility ?? 'private';
   if (o.github && !git(cwd, ['remote', 'get-url', 'origin']).stdout.trim()) {
-    const gh = spawnSync(process.env.DAYLIGHT_GH || 'gh', ['repo', 'create', basename(cwd), '--private', '--source=.', '--remote=origin'], { cwd, encoding: 'utf8' });
-    if (gh.status === 0) created.push('github repo (' + basename(cwd) + ', private, remote=origin)');
+    const gh = spawnSync(process.env.DAYLIGHT_GH || 'gh', ['repo', 'create', basename(cwd), '--' + vis, '--source=.', '--remote=origin'], { cwd, encoding: 'utf8' });
+    if (gh.status === 0) created.push('github repo (' + basename(cwd) + ', ' + vis + ', remote=origin)');
     else created.push('github repo skipped: ' + (gh.stderr || gh.stdout).trim().slice(0, 120));
   }
   const ci = scaffoldCi(cwd, language, o.github);

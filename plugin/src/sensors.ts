@@ -106,7 +106,7 @@ function runFastUncached(cwd: string, cfg: any, only?: string[], o: { docs?: boo
     for (const h of secretHits(files)) { const i = h.lastIndexOf(':'); m.push(rel(h.slice(0, i)) + h.slice(i) + ' secret pattern -> remove it and read it from the environment'); }
     results.push({ name: 'secrets', ok: !m.length, messages: m });
   }
-  if (o.docs || only?.includes('docs')) results.push(docsCheck(cwd));
+  if (o.docs || only?.includes('docs')) results.push(docsCheck(cwd, cfg.runtime));
   if (o.audit !== false) for (const r of results) append(auditFile(cwd), { kind: 'sensor', phase: 'sensors', name: r.name, ok: r.ok, messages: r.messages.slice(0, 5) });
   return { ok: results.every((r) => r.ok), results };
 }

@@ -231,7 +231,9 @@ if (cmd === 'config') {
 } else if (cmd === 'init') {
   const { initRepo } = await import('./init.ts'); const { resolveConfig } = await import('./config.ts');
   const cfg = resolveConfig(process.cwd(), { config: opt('config') });
-  console.log(JSON.stringify(await initRepo(process.cwd(), cfg, { stack: opt('stack'), gates: opt('gates'), github: flag('github') }), null, 2));
+  if (opt('visibility') && !['public', 'private'].includes(opt('visibility')!)) fail('--visibility takes public or private');
+  if (opt('runtime') && !['local', 'cloud'].includes(opt('runtime')!)) fail('--runtime takes local or cloud');
+  console.log(JSON.stringify(await initRepo(process.cwd(), cfg, { stack: opt('stack'), gates: opt('gates'), github: flag('github'), visibility: opt('visibility') as any, runtime: opt('runtime') as any }), null, 2));
 } else if (cmd === 'run') {
   if (flag('resume') && !process.env.DAYLIGHT_RUN) { // resume the recorded run rather than starting an adhoc one over it
     const { existsSync: ex, readFileSync: rf } = await import('node:fs'); const p = join(process.cwd(), '.daylight/run-state.json');

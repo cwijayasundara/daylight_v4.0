@@ -93,3 +93,13 @@ test('docs: daylight sensors run --only docs runs the check from the CLI', () =>
   const r = cli(['sensors', 'run', '--only', 'docs'], { cwd: d, env: { DAYLIGHT_RUN: 'r1' } });
   assert.notEqual(r.code, 0); assert.match(r.out + r.err, /README.md is missing/);
 });
+
+test('docs: cloud runtime needs PORT and BASE_URL in .env_template, local does not', () => {
+  const d = good();
+  const m = docsCheck(d, 'cloud').messages.join('\n');
+  for (const v of ['PORT', 'BASE_URL']) assert.match(m, new RegExp('\\.env_template: ' + v + ' '));
+  assert.deepEqual(docsCheck(d).messages, []);
+  put(d, '.env_template', '# the foo\nFOO=\n# the bar\nBAR=\n# listen port (default 8080)\nPORT=\n# smoke target\nBASE_URL=\n');
+  put(d, 'README.md', README + '\nPORT and BASE_URL are described here.\n');
+  assert.deepEqual(docsCheck(d, 'cloud').messages, []);
+});

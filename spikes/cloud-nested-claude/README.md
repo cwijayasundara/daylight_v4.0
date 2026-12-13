@@ -13,7 +13,7 @@
 | 3. file write | The generator cannot edit code headlessly |
 | 4. hooks | Guards and the audit log would be silently absent |
 
-The environment block is information for test 2 (Node version, Docker daemon). A pass covers only these checks, not a full Daylight run, long runtimes, or the outer session's plugin hooks.
+The environment block is information for test 2 (Node version, Docker daemon). It also prints the `origin` remote URL (credentials redacted) and the exit code of `gh api user --jq .login`: in a cloud session the remote is a proxy URL, and a non-zero `gh api user` exit means GitHub calls need a token the session does not provide. A pass covers only these checks, not a full Daylight run, long runtimes, or the outer session's plugin hooks.
 
 Defaults to `claude-haiku-5-5` to keep it cheap; override with `PROBE_MODEL`.
 

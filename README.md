@@ -79,8 +79,8 @@ The [architecture diagram](docs/factory-architecture.svg) shows the full loop; t
 ## Command Reference
 | Command | Purpose |
 |---|---|
-| `/daylight:ship <idea \| docs/file> [--stack ts\|python\|rust] [--gates 0\|2] [--github]` | **One-command end-to-end:** `init` (optional private GitHub repo) → `brainstorm` → (1 PRD approval) → auto-commit → `/daylight:goal` |
-| `/daylight:init [--stack ts\|python\|rust] [--gates 0\|2] [--github]` | Scaffold the factory into the target repo (`.daylight/factory/`, `daylight.yaml`, starter `prd.md`, optional `gh repo create`) |
+| `/daylight:ship <idea \| docs/file> [--stack ts\|python\|rust] [--gates 0\|2] [--github] [--visibility public\|private] [--runtime local\|cloud]` | **One-command end-to-end:** `init` (optional private GitHub repo) → `brainstorm` → (1 PRD approval) → auto-commit → `/daylight:goal` |
+| `/daylight:init [--stack ts\|python\|rust] [--gates 0\|2] [--github] [--visibility public\|private] [--runtime local\|cloud]` | Scaffold the factory into the target repo (`.daylight/factory/`, `daylight.yaml`, starter `prd.md`, optional `gh repo create`, private unless `--visibility public`; `--runtime cloud` writes `runtime: cloud` and `deploy.target: remote`) |
 | `/daylight:brainstorm [topic \| docs/file] [--out prd.md]` | Phase 0: interactively brainstorm a feature/app and write a triage-validated `prd.md` |
 | `/daylight:run <work-item> [--agents] [--resume]` | Run the full factory on a PRD, task file or GitHub issue URL; resumes after timeouts/escalations |
 | `/daylight:goal <prd.md> [--agents] [--max-resumes 3]` | Supervised auto-resume loop across inner-loop escalations (seeded with prior evaluator findings) until `done` or a human gate |

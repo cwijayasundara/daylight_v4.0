@@ -43,11 +43,12 @@ function templateKeys(t: string, msgs: string[]): string[] {
   return keys;
 }
 
-export function docsCheck(cwd: string): Res {
+export function docsCheck(cwd: string, runtime = 'local'): Res {
   const msgs: string[] = [], docker = hasDocker(cwd);
   for (const f of DOC_FILES) if (read(cwd, f) === undefined) msgs.push(f + ' is missing -> write it at the repository root');
   const env = read(cwd, ENV_TEMPLATE), keys = env === undefined ? [] : templateKeys(env, msgs);
-  if (env !== undefined) for (const v of envReads(cwd)) if (!keys.includes(v)) msgs.push(ENV_TEMPLATE + ': ' + v + ' is read by the app but not listed -> add "' + v + '=" with a comment saying what it is');
+  const wanted = runtime === 'cloud' ? ['PORT', 'BASE_URL'] : []; // the cloud app listens on $PORT and its smoke script targets $BASE_URL
+  if (env !== undefined) for (const v of new Set([...envReads(cwd), ...wanted])) if (!keys.includes(v)) msgs.push(ENV_TEMPLATE + ': ' + v + ' is read by the app but not listed -> add "' + v + '=" with a comment saying what it is');
   const readme = read(cwd, 'README.md');
   if (readme !== undefined) {
     msgs.push(...sections('README.md', readme, [['Prerequisites', /prerequisite|requirement/], ['Setup', /set ?up|install|getting started|configur/], ['Run', /\brun|usage|start/], ['Test', /test/], ...(docker ? [['Deploy', /deploy|docker|container/] as [string, RegExp]] : [])]));
