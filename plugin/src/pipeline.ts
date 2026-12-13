@@ -13,6 +13,7 @@ import { triage } from './triage.ts';
 import { extractJson } from './lib/json.ts';
 import { gate2, findingFeedback, type Evidence } from './pr-decision.ts';
 import { repoSlug } from './github.ts';
+import { saveState, restoreState } from './statestore.ts';
 import { preflight } from './preflight.ts';
 import { prdCheck } from './design.ts';
 import { ingest } from './ingest.ts';
@@ -77,7 +78,12 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   const f = auditFile(cwd), run = runId(), branch = 'daylight/run-' + run;
   if (git(cwd, ['check-ref-format', 'refs/heads/' + branch]).status !== 0) return { ok: false, stage: 'start', msg: 'DAYLIGHT_RUN must form a valid Git branch name' };
   // ADR-020: coarse checkpoints (design, plan, inner) in .daylight/run-state.json so a retry resumes instead of restarting from design
-  const rsFile = join(cwd, '.daylight/run-state.json');
+  const rsFile = join(cwd, '.daylight/run-state.json'), cloud = cfg.runtime === 'cloud';
+  if (cloud && o.resume && !existsSync(rsFile)) { // a fresh machine: the run state lives in the state repo, the run branch on origin
+    const r = restoreState(cwd, cfg, run);
+    if (!r.ok) return { ok: false, stage: 'start', msg: 'could not restore the run state: ' + r.detail };
+    git(cwd, ['fetch', '-q', 'origin', branch + ':' + branch]); // a missing remote branch is caught by the checks below
+  }
   const oldRs = existsSync(rsFile) ? JSON.parse(readFileSync(rsFile, 'utf8')) : null;
   if (o.resume && oldRs?.run !== run) return { ok: false, stage: 'start', msg: 'no run "' + run + '" to resume' + (oldRs?.run ? ' (the recorded run is "' + oldRs.run + '"; run with DAYLIGHT_RUN=' + oldRs.run + ')' : '') + '; gate state left untouched' };
   if (o.resume && o.baseExplicit && o.base !== oldRs.base) return { ok: false, stage: 'start', msg: 'resume uses the recorded base ' + oldRs.base + '; start a new run to change it' };
@@ -105,7 +111,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   let wi: WorkItem, content: string;
   try {
     if (issue) {
-      const origin = repoSlug(cwd);
+      const origin = repoSlug(cwd, cfg.github?.repo);
       if (origin && origin.toLowerCase() !== arg.split('/').slice(3, 5).join('/').toLowerCase()) throw new Error('the issue must belong to the target repository (' + origin + ')');
       wi = o.resume && oldRs.prd === arg && oldRs.issue ? oldRs.issue : normalize(arg, cwd);
       content = '# ' + wi.title + '\n\nSource: ' + arg + '\n\n' + wi.body + '\n';
@@ -132,7 +138,16 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     rs.fixCount = oldRs.fixCount;
   }
   const save = () => { const tmp = rsFile + '.' + process.pid + '.tmp'; writeFileSync(tmp, JSON.stringify(rs, null, 2)); renameSync(tmp, rsFile); };
-  const mark = (n: string) => { rs.phases[n] = true; save(); };
+  let statePushed = false; // Task 6: stage 'done' needs at least one saved state
+  /** save() plus, on cloud runs, the run branch to origin and the state to the state repo: a lost VM resumes from what was pushed. */
+  const persist = () => {
+    save();
+    if (!cloud) return;
+    if (git(cwd, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branch]).status === 0) { const p = git(cwd, ['push', '-q', 'origin', branch]); append(f, { kind: 'x_branch_push', phase: 'state', ok: p.status === 0, detail: p.stderr.trim().slice(0, 300) }); }
+    if (saveState(cwd, cfg, run).ok) statePushed = true;
+  };
+  const finish = (r: Result): Result => { persist(); return r; };
+  const mark = (n: string) => { rs.phases[n] = true; persist(); };
   const stopIf = (n: string): Result | null => (o.stopAfter === n ? { ok: true, stage: n, msg: 'stopped after ' + n } : null);
   save();
   mkdirSync(dirname(resolve(cwd, prd)), { recursive: true });
@@ -150,7 +165,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   const hoFile = join(cwd, '.daylight/handoff.json');
   /** A published handoff is only true while its head and checks hold: any stop, and any new run, withdraws it. */
   const withdraw = (why: string) => { if (!existsSync(hoFile)) return; unlinkSync(hoFile); append(f, { kind: 'x_handoff_withdrawn', phase: 'handoff', reason: why.slice(0, 200) }); };
-  const stop = (stage: string, msg: string): Result => { if (handoff) withdraw(stage + ': ' + msg); append(f, { kind: 'x_stop_run', phase: stage, msg }); return { ok: false, stage, msg, report: writeReport() }; };
+  const stop = (stage: string, msg: string): Result => { if (handoff) withdraw(stage + ': ' + msg); append(f, { kind: 'x_stop_run', phase: stage, msg }); return finish({ ok: false, stage, msg, report: writeReport() }); };
   /** A stop that waits on a person: write the gate request with the one command to run, and notify. */
   const stopHuman = (stage: string, msg: string, gate: 'design' | 'pr' | 'escalation', evidence: string[]): Result => {
     const env = 'DAYLIGHT_RUN=' + run + ' node ' + CLI;
@@ -226,7 +241,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     return stop('gate1', 'design not approved within the retry cap');
   });
   if ('ok' in design && design.ok === false) return design as Result;
-  if (!designDone) { git(cwd, ['add', '-A', cfg.design_dir, 'docs/wiki']); git(cwd, ['commit', '-q', '-m', 'daylight: approved design artefacts\n\nDaylight-Run: ' + run]); }
+  if (!designDone) { git(cwd, ['add', '-A', cfg.design_dir, ...(existsSync(join(cwd, 'docs/wiki')) ? ['docs/wiki'] : [])]); git(cwd, ['commit', '-q', '-m', 'daylight: approved design artefacts\n\nDaylight-Run: ' + run]); } // a missing pathspec fails the whole add
   mark('design');
   if (cfg.gates.design.human_required && !humanDesignApproved(cwd, dir)) return stopHuman('gate1', 'a human decision is required for the design gate (gates.design.human_required)', 'design', ['intent.md', 'spec.md', 'architecture.md'].map((n) => join(cfg.design_dir, n)));
   { const s = stopIf('design'); if (s) return s; }
@@ -253,14 +268,14 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   if (rs.gate1Feedback && !rs.gate1Applied) { // the human's Gate 1 notes reach every task, once
     const pf = join(cwd, '.daylight/plan.json'), plan = JSON.parse(readFileSync(pf, 'utf8'));
     for (const t of plan.tasks) t.feedback = (t.feedback ? t.feedback + '\n\n' : '') + 'Design reviewer notes (apply where they concern this task):\n' + rs.gate1Feedback;
-    writeFileSync(pf, JSON.stringify(plan, null, 2)); rs.gate1Applied = true; save();
+    writeFileSync(pf, JSON.stringify(plan, null, 2)); rs.gate1Applied = true; persist();
   }
   mark('plan'); { const s = stopIf('plan'); if (s) return s; }
   const docs = cfg.docs?.required !== false; // every app ships README.md, ARCHITECTURE.md and .env_template; the last task writes them
   const tasks = docs ? markDocsTask(join(cwd, '.daylight/plan.json')) : loadPlan(join(cwd, '.daylight/plan.json'));
   const sense = async (wt: string, withDocs: boolean) => { const r = runFast(wt, cfg, undefined, { docs: withDocs, cacheRoot: cwd }); return { ok: r.ok, messages: r.results.flatMap((x) => x.messages).join('\n') }; };
 
-  const status = rs.phases.inner ? Object.fromEntries(tasks.map((t) => [t.id, 'passed'])) : await ph('inner', () => runInner(cwd, tasks, cfg, { spec: join(dir, 'spec.md'), integrate: true, resume: o.resume, done: Object.keys(rs.tasks).filter((id) => rs.tasks[id] === 'passed'), onTask: (id: string, s: string) => { rs.tasks[id] = s; save(); }, sensors: (wt, t) => sense(wt, docs && !!t.docs) }));
+  const status = rs.phases.inner ? Object.fromEntries(tasks.map((t) => [t.id, 'passed'])) : await ph('inner', () => runInner(cwd, tasks, cfg, { spec: join(dir, 'spec.md'), integrate: true, resume: o.resume, done: Object.keys(rs.tasks).filter((id) => rs.tasks[id] === 'passed'), onTask: (id: string, s: string) => { rs.tasks[id] = s; persist(); }, sensors: (wt, t) => sense(wt, docs && !!t.docs) }));
   if (Object.values(status).some((s) => s !== 'passed')) return stopHuman('inner', 'tasks not passed: ' + JSON.stringify(status), 'escalation', ['.daylight/audit/' + run + '.jsonl']);
   mark('inner'); { const s = stopIf('inner'); if (s) return s; }
 
@@ -281,10 +296,10 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
       }
       rs.fullReviewHead = candidate;
       delete rs.reviewedHead;
-      save();
+      persist();
     }
     const err = await runReviews(['--full-range', baseSha + '..' + rs.fullReviewHead]);
-    if (!err) { rs.reviewedHead = candidate; save(); }
+    if (!err) { rs.reviewedHead = candidate; persist(); }
     return err;
   };
   const checks = async (candidate: string): Promise<(Result & { final?: boolean }) | null> => {
@@ -321,7 +336,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     }
     const [before, after] = range.split('..');
     if (rs.reviewedHead === before) rs.reviewedHead = after;
-    delete rs.pendingReview; save();
+    delete rs.pendingReview; persist();
     return null;
   };
   /** ADR-019: a fix task is a normal task (generator + evaluator + sensors) with broad paths, kept out of plan.json with a unique id per session.
@@ -335,7 +350,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
       rs.fixCount = (rs.fixCount ?? 0) + 1;
       id = 'fix' + rs.fixCount;
       if (ciHead) repairs[ciHead] = id;
-      save();
+      persist();
     }
     const pre = git(cwd, ['rev-parse', 'HEAD']).stdout.trim();
     const t = { id, title: 'Address ' + (kind === 'findings' ? 'review findings' : 'failed checks') + ' (round ' + round + ')', acs: [] as string[], paths: ['src/', 'tests/', 'scripts/', 'docs/', 'package.json', 'Dockerfile', 'docker-compose.yml', '.dockerignore', ...DOC_FILES], deps: [] as string[], size: 'medium' as const, tdd: kind === 'findings' ? undefined : false, fix: kind === 'findings', feedback };
@@ -343,7 +358,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     if (s[t.id] !== 'passed') return { stage: 'fix', msg: 'fix task not passed' };
     // every passed fix lands code: both reviews read its diff (new blocking findings reach Gate 2 through the per-fix review files)
     const range = pre + '..' + git(cwd, ['rev-parse', 'HEAD']).stdout.trim();
-    rs.pendingReview = { intent: t.id, range, ...(kind === 'findings' ? { fed } : {}) }; save();
+    rs.pendingReview = { intent: t.id, range, ...(kind === 'findings' ? { fed } : {}) }; persist();
     return reviewFix();
   };
   const gate2Evidence = (): Evidence => {
@@ -374,7 +389,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     const ready = new Set<string>(); for (const e of evs) { if (e.kind === 'x_review_ready') ready.add(e.head); else if (e.kind === 'x_handoff_withdrawn') ready.clear(); }
     if (!ready.has(head)) append(f, { kind: 'x_review_ready', phase: 'handoff', head, pr: prUrl, base: baseSha });
     await afterHandoff(head, evidence);
-    return { ok: true, stage: 'review-ready', msg: 'review-ready: ' + prUrl + ' at ' + head.slice(0, 7) + '; merge on GitHub (.daylight/handoff.json)', report: writeReport() };
+    return finish({ ok: true, stage: 'review-ready', msg: 'review-ready: ' + prUrl + ' at ' + head.slice(0, 7) + '; merge on GitHub (.daylight/handoff.json)', report: writeReport() });
   };
   const resumedHead = git(cwd, ['rev-parse', 'HEAD']).stdout.trim();
   const humanDone = humanApprovedHead(cwd, resumedHead); // bug 3: a human approval of this exact head is final; do not re-run checks or the agent approver over it
@@ -387,7 +402,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
       const c = await ph('ci', () => waitForChecks(cwd, branch, resumedHead, cfg, req));
       append(f, { kind: 'x_ci', phase: 'ci', state: c.state, head: resumedHead, detail: c.detail });
       const url = openPrUrl(cwd, branch);
-      if (c.state === 'green' && url) { await afterHandoff(resumedHead, prior.evidence ?? {}); return { ok: true, stage: 'review-ready', msg: 'review-ready: ' + url + ' at ' + resumedHead.slice(0, 7) + ' (revalidated)', report: writeReport() }; }
+      if (c.state === 'green' && url) { await afterHandoff(resumedHead, prior.evidence ?? {}); return finish({ ok: true, stage: 'review-ready', msg: 'review-ready: ' + url + ' at ' + resumedHead.slice(0, 7) + ' (revalidated)', report: writeReport() }); }
       return stopHuman('ci', 'the published handoff no longer holds: ' + (url ? 'CI ' + c.state + ': ' + c.detail : 'the pull request is not open'), 'escalation', ['.daylight/audit/' + run + '.jsonl']);
     }
   }
@@ -421,7 +436,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
         const evidence = ['.daylight/audit/' + run + '.jsonl', '.daylight/pr-body.md'];
         if (c.state === 'red') {
           const redHeads: string[] = (rs.ciRedHeads ??= []);
-          if (!redHeads.includes(head)) { redHeads.push(head); save(); }
+          if (!redHeads.includes(head)) { redHeads.push(head); persist(); }
           if (redHeads.length >= (handoff ? Math.min(cfg.ci.max_rounds, 2) : cfg.ci.max_rounds)) return stopHuman('ci', 'CI red on ' + head.slice(0, 7) + ' (' + redHeads.length + ' red heads, ci.max_rounds ' + cfg.ci.max_rounds + '): ' + c.detail, 'escalation', evidence);
           const x = await fixTask(round + 1, 'CI failed:\n' + failureLog(cwd, c.failed), 'checks', [], head);
           if (x) return stopHuman(x.stage, x.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl']);
@@ -482,7 +497,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   const dep = await ph('deploy', () => cmd(['deploy', '--head', head]));
   append(f, { kind: 'x_deploy_result', phase: 'deploy', ok: dep.status === 0, head, out: (dep.stdout + dep.stderr).slice(-300) });
   await ph('reflect', () => cmd(['reflect', '--run', run]));
-  return dep.status === 0 ? { ok: true, stage: 'done', msg: 'deployed; ' + dep.stdout.trim(), report: writeReport() } : stop('deploy', dep.stdout + dep.stderr);
+  return dep.status === 0 ? finish({ ok: true, stage: 'done', msg: 'deployed; ' + dep.stdout.trim(), report: writeReport() }) : stop('deploy', dep.stdout + dep.stderr);
 }
 
 /** The audit events that cover `head` for each handoff evidence kind (ids), and the kinds with none. A check counts only for this head; a review only as the full
