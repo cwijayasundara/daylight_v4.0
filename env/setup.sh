@@ -20,10 +20,18 @@ if [ ! -x "$node_dir/bin/node" ]; then
     *) arch=x64 ;;
   esac
   base="https://nodejs.org/dist/latest-v24.x"
-  name="$(curl -fsSL "$base/SHASUMS256.txt" | grep -o "node-v24[^ ]*-linux-$arch\.tar\.xz" | head -1)"
-  [ -n "$name" ] || { echo "could not resolve a Node 24 download" >&2; exit 1; }
+  sums="$(curl -fsSL "$base/SHASUMS256.txt")"
+  line="$(grep -E "^[0-9a-f]{64}  node-v24[^ ]*-linux-$arch\.tar\.xz$" <<<"$sums" | head -1 || true)"
+  name="${line##* }" want="${line%% *}"
+  [ -n "$line" ] || { echo "could not resolve a Node 24 download" >&2; exit 1; }
   tmp="$(mktemp -d)"
   curl -fsSL -o "$tmp/$name" "$base/$name"
+  if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum "$tmp/$name")"; else got="$(shasum -a 256 "$tmp/$name")"; fi
+  if [ "${got%% *}" != "$want" ]; then
+    echo "checksum mismatch for $name (expected $want, got ${got%% *}); not installing" >&2
+    rm -rf "$tmp"
+    exit 1
+  fi
   mkdir -p "$node_dir"
   tar -xJf "$tmp/$name" -C "$node_dir" --strip-components=1
   rm -rf "$tmp"

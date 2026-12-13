@@ -17,13 +17,13 @@ The routine payload is one of:
    ```
 
    For `resume <run>`, use the same command with `--resume` added. Run it in the background and wait on it; do not poll in a tight loop.
-3. Read `.daylight/summary.json`. It is JSON of the form `{ok, stage, msg}`. Stage `done` means success.
-4. If the run stopped with an escalation at the inner stage, it is resumable. Re-run the same command with `--resume`, up to 3 times in total (the `/daylight:goal` rule). After 3 resumes, stop and report the last result.
-5. Any other failure (a different stage, or `ok: false` outside the inner stage) is not resumable. Do not retry it.
+3. Read `.daylight/summary.json`. The run's outcome is its `result` field: `{ok, stage, msg, report}` (the rest of the file is the run summary: `phases`, `totals`, `gates`, `deploy`, `smoke`, `pr`, `run`, ...). `result.stage` `done` with `result.ok` `true` means success.
+4. If the run stopped with an escalation at the inner stage (`result.stage` is `inner`), it is resumable. Re-run the same command with `--resume`, up to 3 times in total (the `/daylight:goal` rule). After 3 resumes, stop and report the last result.
+5. Any other failure (`result.ok` is `false` at any other `result.stage`) is not resumable. Do not retry it.
 
 ## Report
 
-Reply with the final summary JSON exactly as written in `.daylight/summary.json`, followed by one line saying whether the run succeeded and how many resumes were used.
+Reply with the final `result` object exactly as written in `.daylight/summary.json`, followed by one line saying whether the run succeeded and how many resumes were used.
 
 ## Rules
 

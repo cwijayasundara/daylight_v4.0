@@ -6,17 +6,24 @@ ok() { echo "PASS: $1"; }
 bad() { echo "FAIL: $1"; fail=1; }
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi; }
 
-# $1 = tmp dir. Builds a copy of the wrapper whose gcp/setup.sh is a logging stub,
-# plus stub gh/git/node first on PATH. Every call is appended to $1/log.
+# $1 = tmp dir. Builds a copy of the wrapper with the REAL gcp/setup.sh (mode kept),
+# plus stub gh/gcloud/git/node first on PATH. Every call is appended to $1/log.
 mk() {
   local t="$1"
   mkdir -p "$t/bin" "$t/wrapper/bootstrap" "$t/wrapper/gcp" "$t/wrapper/templates" "$t/work" "$t/daylight/plugin/src"
   : > "$t/log"
-  cp "$here/bootstrap/new-app.sh" "$t/wrapper/bootstrap/new-app.sh"
+  cp -p "$here/bootstrap/new-app.sh" "$t/wrapper/bootstrap/new-app.sh"
+  cp -p "$here/gcp/setup.sh" "$t/wrapper/gcp/setup.sh"
   cp "$here/templates/deploy-cloudrun.yml" "$t/wrapper/templates/deploy-cloudrun.yml"
-  cat > "$t/wrapper/gcp/setup.sh" <<EOS
+  cat > "$t/bin/gcloud" <<EOS
 #!/usr/bin/env bash
-echo "gcp/setup.sh \$*" >> "$t/log"
+echo "gcloud \$*" >> "$t/log"
+case "\$*" in
+  *"providers describe"*--format*) echo "projects/1/locations/global/workloadIdentityPools/github/providers/\$5";;
+  *"pools describe"*--format*) echo "projects/1/locations/global/workloadIdentityPools/github";;
+  *" describe "*) exit 1;;
+esac
+exit 0
 EOS
   cat > "$t/bin/gh" <<EOS
 #!/usr/bin/env bash
@@ -42,7 +49,7 @@ if [ "\$CI_MODE" = named ]; then
 fi
 exit 0
 EOS
-  chmod +x "$t/bin/"* "$t/wrapper/gcp/setup.sh"
+  chmod +x "$t/bin/"*
 }
 
 run() { # $1 = tmp, $2 = CI_MODE (named|none); args follow
@@ -57,7 +64,9 @@ log="$t/log"
 prev=0; i=0
 for pat in '^gh repo create my-app --public --clone' \
            '^node .*/plugin/src/cli.ts init --stack python --gates 0 --runtime cloud$' \
-           '^gcp/setup.sh --project P --region R --repo owner/my-app$' \
+           '^gcloud services enable ' \
+           '^gcloud iam workload-identity-pools providers create-oidc gh-my-app ' \
+           '^gh variable set GCP_WIF_PROVIDER --body projects/1/locations/global/workloadIdentityPools/github/providers/gh-my-app --repo owner/my-app$' \
            '^gh repo create my-app-daylight-state --private' \
            '^git commit .*initial baseline' \
            '^git push -u origin main' \
@@ -73,11 +82,31 @@ check "contexts: job name when set" grep -q '"Build and test"' "$log"
 check "required_pull_request_reviews null" grep -q '"required_pull_request_reviews": *null' "$log"
 check "enforce_admins false" grep -q '"enforce_admins": *false' "$log"
 
-# no daylight-ci.yml: warn, empty contexts
+check "runs the real gcp/setup.sh" grep -q '^gcloud iam workload-identity-pools create github' "$log"
+
+# scripts are executable in the git index (a fresh clone runs them directly)
+for s in bootstrap/new-app.sh gcp/setup.sh env/setup.sh tests/*.sh; do
+  check "$s is 100755 in git" bash -c "git -C '$here' ls-files -s -- '$s' | grep -q '^100755 '"
+done
+
+# stack defaults to ts
+t4="$(mktemp -d)"; mk "$t4"
+if out="$(run "$t4" named my-app --project P --region R)"; then ok "default stack run exits 0"; else bad "default stack run exits 0"; echo "$out"; fi
+check "default stack is ts" grep -qE '^node .* init --stack ts --gates 0 --runtime cloud$' "$t4/log"
+
+# a stack the factory does not know is refused before any call
+t5="$(mktemp -d)"; mk "$t5"
+if out="$(run "$t5" named my-app --stack node --project P --region R)"; then bad "unknown stack refused"; else ok "unknown stack refused"; fi
+check "unknown stack names the choices" grep -q 'ts, python or rust' <<<"$out"
+check "unknown stack makes no calls" bash -c "! grep -q . '$t5/log'"
+
+# no daylight-ci.yml: hard error before anything is pushed or protected
 t2="$(mktemp -d)"; mk "$t2"
-if out="$(run "$t2" none my-app --stack node --project P --region R)"; then ok "no-ci run exits 0"; else bad "no-ci run exits 0"; echo "$out"; fi
-check "warns when daylight-ci.yml missing" bash -c "echo '$out' | grep -qi 'warning.*daylight-ci.yml'"
-check "protection still applied with empty contexts" grep -q '"contexts": *\[\]' "$t2/log"
+if out="$(run "$t2" none my-app --stack python --project P --region R)"; then bad "no-ci run fails"; else ok "no-ci run fails"; fi
+check "error names daylight-ci.yml" grep -qi 'error.*daylight-ci.yml' <<<"$out"
+check "no-ci: no push" bash -c "! grep -q '^git push' '$t2/log'"
+check "no-ci: no branch protection" bash -c "! grep -q 'branches/main/protection' '$t2/log'"
+check "no-ci: no GCP setup" bash -c "! grep -q '^gcloud' '$t2/log'"
 
 # refuses non-empty target
 t3="$(mktemp -d)"; mk "$t3"; mkdir -p "$t3/work/my-app"; echo x > "$t3/work/my-app/file"

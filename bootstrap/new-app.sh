@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Create a public app repo wired for Daylight cloud runs and Cloud Run deploys.
-# Usage: bootstrap/new-app.sh <app> [--stack S] --project P --region R
+# Usage: bootstrap/new-app.sh <app> [--stack ts|python|rust] --project P --region R
 # Run from the directory that should contain the new <app> checkout.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 daylight="${DAYLIGHT:-$HOME/daylight}"
 
-app="" stack="node" project="" region=""
+app="" stack="ts" project="" region=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --stack) stack="${2:-}"; shift 2;;
@@ -17,9 +17,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -z "$app" ] || [ -z "$project" ] || [ -z "$region" ]; then
-  echo "usage: bootstrap/new-app.sh <app> [--stack S] --project P --region R" >&2
+  echo "usage: bootstrap/new-app.sh <app> [--stack ts|python|rust] --project P --region R" >&2
   exit 2
 fi
+case "$stack" in
+  ts|python|rust) ;;
+  *) echo "unknown stack: $stack (use ts, python or rust)" >&2; exit 2;;
+esac
 if [ -d "$app" ] && [ -n "$(ls -A "$app")" ]; then
   echo "refusing: $app exists and is not empty" >&2
   exit 1
@@ -32,23 +36,14 @@ cd "$app"
 
 node "$daylight/plugin/src/cli.ts" init --stack "$stack" --gates 0 --runtime cloud
 
-mkdir -p .github/workflows
-cp "$here/templates/deploy-cloudrun.yml" .github/workflows/deploy-cloudrun.yml
-
-"$here/gcp/setup.sh" --project "$project" --region "$region" --repo "$owner/$app"
-
-gh repo create "$app-daylight-state" --private
-
-git add -A
-git commit -m "initial baseline"
-git branch -M main
-git push -u origin main
-
-# Required status checks: job 'name:' if set, else the job key, from daylight-ci.yml.
+# main is protected by the CI checks: without the CI workflow nothing would gate a merge.
 ci=.github/workflows/daylight-ci.yml
-contexts=""
-if [ -f "$ci" ]; then
-  contexts="$(awk '
+if [ ! -f "$ci" ]; then
+  echo "error: init did not write $ci; stopping before anything is pushed or protected ($app was created on GitHub, empty)" >&2
+  exit 1
+fi
+# Required status checks: job 'name:' if set, else the job key, from daylight-ci.yml.
+contexts="$(awk '
     function flush() { if (key != "") { printf "%s\"%s\"", sep, (name != "" ? name : key); sep = ", " } key = ""; name = "" }
     /^jobs:/ { injobs = 1; next }
     injobs && /^[^ #]/ { flush(); injobs = 0 }
@@ -56,9 +51,22 @@ if [ -f "$ci" ]; then
     injobs && key != "" && /^    name:/ { n = $0; sub(/^    name:[ ]*/, "", n); gsub(/^["\047]|["\047]$/, "", n); name = n }
     END { flush() }
   ' "$ci")"
-else
-  echo "warning: $ci not found; protecting main with no required status checks" >&2
+if [ -z "$contexts" ]; then
+  echo "error: no jobs found in $ci; stopping before anything is pushed or protected" >&2
+  exit 1
 fi
+
+mkdir -p .github/workflows
+cp "$here/templates/deploy-cloudrun.yml" .github/workflows/deploy-cloudrun.yml
+
+bash "$here/gcp/setup.sh" --project "$project" --region "$region" --repo "$owner/$app"
+
+gh repo create "$app-daylight-state" --private
+
+git add -A
+git commit -m "initial baseline"
+git branch -M main
+git push -u origin main
 
 gh api -X PUT "repos/$owner/$app/branches/main/protection" --input - <<EOF
 {
