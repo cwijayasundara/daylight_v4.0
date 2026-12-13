@@ -12,6 +12,8 @@ import { treeKey, cacheGet, cachePut, saveTestsOutput } from './sensorcache.ts';
 
 export interface Res { name: string; ok: boolean; messages: string[]; out?: string }
 const lineOf = (s: string, i: number) => s.slice(0, i).split('\n').length;
+/** 'path:line' for every file that matches a secret pattern (first match per pattern), shared by the secrets sensor and the state store. */
+export const secretHits = (files: string[]): string[] => files.flatMap((f) => { const t = readFileSync(f, 'utf8'); return SECRETS.flatMap((re) => { const x = new RegExp(re.source, re.flags.replace('g', '')).exec(t); return x ? [f + ':' + lineOf(t, x.index)] : []; }); });
 
 const START = /(?:function\s+([\w$]+)\s*\([^)]*\)[^{;]*\{)|(?:(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*(?::[^=>{]+)?=>\s*\{)|(?:^[ \t]*(?:(?:public|private|protected|static|async)\s+)*([\w$]+)\s*\([^)]*\)\s*(?::\s*[^{;]+)?\{)/gm;
 const KW = new Set(['if', 'for', 'while', 'switch', 'catch', 'function', 'return', 'else']);
@@ -101,7 +103,7 @@ function runFastUncached(cwd: string, cfg: any, only?: string[], o: { docs?: boo
   }
   if (want('secrets')) {
     const m: string[] = [];
-    for (const { f, t } of texts) for (const re of SECRETS) { const x = new RegExp(re.source, re.flags.replace('g', '')).exec(t); if (x) m.push(f + ':' + lineOf(t, x.index) + ' secret pattern -> remove it and read it from the environment'); }
+    for (const h of secretHits(files)) { const i = h.lastIndexOf(':'); m.push(rel(h.slice(0, i)) + h.slice(i) + ' secret pattern -> remove it and read it from the environment'); }
     results.push({ name: 'secrets', ok: !m.length, messages: m });
   }
   if (o.docs || only?.includes('docs')) results.push(docsCheck(cwd));
