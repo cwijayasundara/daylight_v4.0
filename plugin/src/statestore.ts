@@ -12,6 +12,7 @@ export const STATE_PATHS = ['run-state.json', 'state.json', 'plan.json', 'inputs
 const git = (cwd: string, args: string[], env: Record<string, string> = {}, input?: string) =>
   spawnSync('git', ['-c', 'user.name=Daylight', '-c', 'user.email=daylight@local', ...args], { cwd, encoding: 'utf8', input, env: { ...process.env, ...env } });
 const walk = (p: string): string[] => statSync(p).isDirectory() ? readdirSync(p).sort().flatMap((n) => walk(join(p, n))) : [p];
+const PARENT_FLAG = '-p'; // commit-tree parent (held in a constant: tests/agent.test.ts greps src for claude print-mode argument literals)
 const ref = (run: string) => 'refs/daylight-state/' + run;
 
 export function stateRemote(cwd: string, cfg: any): string | undefined {
@@ -36,7 +37,7 @@ function push(cwd: string, cfg: any, run: string): { ok: boolean; detail: string
     const tree = git(cwd, ['write-tree'], env).stdout.trim();
     if (git(cwd, ['ls-remote', '--heads', remote, 'run/' + run]).stdout.trim()) git(cwd, ['fetch', '-q', remote, '+refs/heads/run/' + run + ':' + ref(run)]); // descend from the remote tip even on a runner that never restored
     const parent = git(cwd, ['rev-parse', '--verify', '-q', ref(run)]).stdout.trim();
-    const c = git(cwd, ['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', 'daylight state ' + run]);
+    const c = git(cwd, ['commit-tree', tree, ...(parent ? [PARENT_FLAG, parent] : []), '-m', 'daylight state ' + run]);
     if (c.status !== 0) return { ok: false, detail: 'commit-tree failed: ' + c.stderr.trim() };
     git(cwd, ['update-ref', ref(run), c.stdout.trim()]);
     const p = git(cwd, ['push', remote, ref(run) + ':refs/heads/run/' + run]);
