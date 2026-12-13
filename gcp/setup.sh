@@ -21,8 +21,16 @@ fi
 ar_repo="daylight"
 sa_name="daylight-deploy"
 sa="$sa_name@$project.iam.gserviceaccount.com"
-pool="github"
-provider="github"
+pool="github" # shared by every app in the project
+# One provider per repo: each provider's attribute-condition names its own repo.
+# Provider ids: 4-32 chars of [a-z0-9-], starting with a letter.
+provider="gh-$(printf '%s' "${repo#*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')"
+provider="${provider:0:32}"
+while [ "${provider%-}" != "$provider" ]; do provider="${provider%-}"; done
+if [ "${#provider}" -lt 4 ]; then
+  echo "cannot derive a Workload Identity provider id from repo $repo" >&2
+  exit 2
+fi
 
 echo "Enabling APIs"
 gcloud services enable run.googleapis.com artifactregistry.googleapis.com iam.googleapis.com iamcredentials.googleapis.com --project "$project"
