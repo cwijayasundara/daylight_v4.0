@@ -34,6 +34,7 @@ function push(cwd: string, cfg: any, run: string): { ok: boolean; detail: string
       if (u.status !== 0) return { ok: false, detail: 'update-index failed: ' + u.stderr.trim() };
     }
     const tree = git(cwd, ['write-tree'], env).stdout.trim();
+    if (git(cwd, ['ls-remote', '--heads', remote, 'run/' + run]).stdout.trim()) git(cwd, ['fetch', '-q', remote, '+refs/heads/run/' + run + ':' + ref(run)]); // descend from the remote tip even on a runner that never restored
     const parent = git(cwd, ['rev-parse', '--verify', '-q', ref(run)]).stdout.trim();
     const c = git(cwd, ['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', 'daylight state ' + run]);
     if (c.status !== 0) return { ok: false, detail: 'commit-tree failed: ' + c.stderr.trim() };

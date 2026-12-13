@@ -36,6 +36,15 @@ test('cloud save pushes only state paths, leaves HEAD and tree alone, chains com
   assert.equal(sh(b, 'rev-parse', 'run/r1~1').stdout.trim(), first);
   assert.ok(events(d).some((e) => e.kind === 'x_state_push' && e.ok === true));
 });
+test('a fresh clone that never restored still extends the remote branch', () => {
+  const a = repo(), b = bare(), c = repo(); fill(a); fill(c);
+  assert.equal(saveState(a, cloud(b), 'r1').ok, true);
+  put(c, '.daylight/state.json', 'from c');
+  const r = saveState(c, cloud(b), 'r1');
+  assert.equal(r.ok, true, r.detail);
+  assert.equal(sh(b, 'rev-list', '--count', 'run/r1').stdout.trim(), '2');
+  assert.equal(sh(b, 'show', 'run/r1:state.json').stdout, 'from c');
+});
 test('secret-like content blocks the push', () => {
   const d = repo(), b = bare(); fill(d); put(d, '.daylight/reports/leak.md', 'key AKIA' + 'ABCDEFGHIJKLMNOP');
   const r = saveState(d, cloud(b), 'r1');
