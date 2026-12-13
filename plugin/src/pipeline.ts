@@ -26,9 +26,9 @@ import { agentArgs, overBudget, BUDGET_EXIT } from './agent.ts';
 import { runFast } from './sensors.ts';
 import { markDocsTask, DOC_FILES } from './docs.ts';
 import { classify } from './tiers.ts';
-import { git } from './worktree.ts';
+import { git, gitNet } from './worktree.ts';
 import { waitForChecks, failureLog } from './ci.ts';
-import { waitForDeploy } from './remotedeploy.ts';
+import { waitForDeploy, mergedPrSha } from './remotedeploy.ts';
 import { openPrUrl, buildBody } from './pr.ts';
 import { append, auditFile, runId } from './lib/events.ts';
 import { load as loadEvents, touchpoints } from './metrics.ts';
@@ -83,7 +83,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   if (cloud && o.resume && !existsSync(rsFile)) { // a fresh machine: the run state lives in the state repo, the run branch on origin
     const r = restoreState(cwd, cfg, run);
     if (!r.ok) return { ok: false, stage: 'start', msg: 'could not restore the run state: ' + r.detail };
-    git(cwd, ['fetch', '-q', 'origin', branch + ':' + branch]); // a missing remote branch is caught by the checks below
+    gitNet(cwd, ['fetch', '-q', 'origin', branch + ':' + branch]); // a missing remote branch is caught by the checks below
   }
   const oldRs = existsSync(rsFile) ? JSON.parse(readFileSync(rsFile, 'utf8')) : null;
   if (o.resume && oldRs?.run !== run) return { ok: false, stage: 'start', msg: 'no run "' + run + '" to resume' + (oldRs?.run ? ' (the recorded run is "' + oldRs.run + '"; run with DAYLIGHT_RUN=' + oldRs.run + ')' : '') + '; gate state left untouched' };
@@ -91,6 +91,8 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   if (o.resume) o = { ...o, base: oldRs.base };
   const mode = o.resume ? (oldRs.handoff ?? 'delivery') : (o.handoff ?? 'delivery'), handoff = mode === 'pr'; // older checkpoints are delivery runs
   if (o.resume && o.handoff && o.handoff !== mode) return { ok: false, stage: 'start', msg: 'resume uses the recorded workflow ' + mode + '; start a new run to change it' };
+  // cloud: a run whose pull request GitHub already merged (its deploy failed or timed out) resumes at the deploy wait for that merge commit
+  const mergedSha = o.resume && cloud && mode !== 'pr' && cfg.deploy?.target === 'remote' ? mergedPrSha(cwd, cfg, branch) : undefined;
   const req: string[] = handoff ? cfg.ci?.required_checks ?? [] : [];
   if (handoff && git(cwd, ['remote']).stdout.trim() === '') return { ok: false, stage: 'start', msg: '--handoff pr needs a GitHub-backed repository: this checkout has no git remote' };
   if (handoff && !req.length) return { ok: false, stage: 'start', msg: '--handoff pr needs a nonempty ci.required_checks list in daylight.yaml' };
@@ -104,7 +106,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     return { ok: false, stage: 'start', msg: 'the current checkout has uncommitted tracked changes; commit or stash them before running against ' + o.base };
   }
   const baseSha = (o.resume && (oldRs.baseSha || (branchExists && git(cwd, ['merge-base', baseRef, branch]).stdout.trim()))) || base.stdout.trim();
-  if (o.resume && ((branchExists && git(cwd, ['merge-base', '--is-ancestor', baseSha, branch]).status !== 0) || (!branchExists && Object.keys(oldRs.phases ?? {}).length))) {
+  if (o.resume && !mergedSha && ((branchExists && git(cwd, ['merge-base', '--is-ancestor', baseSha, branch]).status !== 0) || (!branchExists && Object.keys(oldRs.phases ?? {}).length))) {
     return { ok: false, stage: 'start', msg: 'the run branch is missing or no longer descends from its recorded base ' + baseSha };
   }
   const issue = isIssueUrl(arg);
@@ -139,22 +141,27 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     rs.fixCount = oldRs.fixCount;
   }
   const save = () => { const tmp = rsFile + '.' + process.pid + '.tmp'; writeFileSync(tmp, JSON.stringify(rs, null, 2)); renameSync(tmp, rsFile); };
-  let statePushed = false; // cloud: stage 'done' needs at least one saved state
-  /** save() plus, on cloud runs, the run branch to origin and the state to the state repo: a lost VM resumes from what was pushed. */
-  const persist = () => {
+  let secretHit = ''; // cloud: the .daylight file whose secret-like content blocked a state push; the run stops for a human
+  /** save() plus, on cloud runs, the run branch to origin and the state to the state repo: a lost VM resumes from what was pushed. True when the state was saved there (always on local runs). */
+  const persist = (): boolean => {
     save();
-    if (!cloud) return;
-    if (git(cwd, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branch]).status === 0) { const p = git(cwd, ['push', '-q', 'origin', branch]); append(f, { kind: 'x_branch_push', phase: 'state', ok: p.status === 0, detail: p.stderr.trim().slice(0, 300) }); }
-    if (saveState(cwd, cfg, run).ok) statePushed = true;
+    if (!cloud) return true;
+    if (git(cwd, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branch]).status === 0) { const p = gitNet(cwd, ['push', '-q', 'origin', branch]); append(f, { kind: 'x_branch_push', phase: 'state', ok: p.status === 0, detail: p.stderr.trim().slice(0, 300) }); }
+    const s = saveState(cwd, cfg, run);
+    if (s.secret) secretHit ||= s.secret;
+    return s.ok;
   };
+  /** Every result passes here: the final save must reach the state repo for a cloud run to be done, and a secret hit always ends in a stop for a human. */
   const finish = (r: Result): Result => {
-    persist();
-    if (!cloud || r.stage !== 'done' || statePushed) return r;
+    const saved = persist();
+    if (!cloud) return r;
+    if (secretHit && r.stage !== 'state') return stopSecret();
+    if (r.stage !== 'done' || saved) return r;
     const msg = 'run state could not be saved to the state repo ' + cfg.state?.remote + ' (see x_state_push in the audit); the run is not done until it is';
     append(f, { kind: 'x_stop_run', phase: 'state', msg }); return { ...r, ok: false, stage: 'state', msg };
   };
   const mark = (n: string) => { rs.phases[n] = true; persist(); };
-  const stopIf = (n: string): Result | null => (o.stopAfter === n ? { ok: true, stage: n, msg: 'stopped after ' + n } : null);
+  const stopIf = (n: string): Result | null => (secretHit ? stopSecret() : o.stopAfter === n ? { ok: true, stage: n, msg: 'stopped after ' + n } : null);
   save();
   mkdirSync(dirname(resolve(cwd, prd)), { recursive: true });
   writeFileSync(resolve(cwd, prd), content);
@@ -177,6 +184,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     const env = 'DAYLIGHT_RUN=' + run + ' node ' + CLI;
     const how = gate === 'design' ? env + ' approve design [--feedback "..."]\n' + env + ' reject design --feedback "..."   (either one resumes the run)'
       : gate === 'pr' ? (handoff ? '' : env + ' approve pr   (merges, deploys, reflects)\n') + env + ' reject pr --feedback "..."   (resumes into a fix round)'
+      : stage === 'deploy' ? 're-run the failed deploy workflow on GitHub (the run linked above, "Re-run failed jobs"), then: ' + env + ' run ' + arg + ' --resume   (resume finds the merged pull request and waits for its deploy again)'
       : 'fix the cause, then: ' + env + ' run ' + arg + ' --resume';
     requestHuman(cwd, cfg, { gate, head: gate === 'pr' ? git(cwd, ['rev-parse', branch]).stdout.trim() : undefined, subject: 'daylight run ' + run + ' needs you at ' + stage + ': ' + msg.split('\n')[0].slice(0, 120), evidence, command: how, detail });
     return stop(stage, msg);
@@ -185,6 +193,16 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     const r = await claude(agentArgs(role, prompt, cfg, { model, effort }), cwd, { DAYLIGHT_AUDIT_ROOT: cwd, DAYLIGHT_RUN: run });
     const p = parseResult(r.stdout); append(f, { kind: 'x_usage', phase, model, ...usageFields(p.usage, p.cost) }); return { text: p.text, over: overBudget(r) };
   };
+  /** Secret-like content in the state copy: nothing is pushed until a person removes it (spec: run-state store). */
+  const stopSecret = (): Result => stopHuman('state', 'secret-like content in .daylight/' + secretHit + ' blocked the push to the state repo; remove it (rotate the secret if it is real), then resume', 'escalation', ['.daylight/' + secretHit]);
+  /** cloud: the deploy workflow on GitHub Actions deploys the merge commit; this machine only waits for it. */
+  const deployRemote = async (sha: string, head: string): Promise<Result> => {
+    const d = await ph('deploy', () => waitForDeploy(cwd, cfg, sha));
+    append(f, { kind: 'x_deploy_result', phase: 'deploy', ok: d.ok, head, sha, url: d.url, out: d.msg.slice(-300) });
+    await ph('reflect', () => cmd(['reflect', '--run', run]));
+    return d.ok ? finish({ ok: true, stage: 'done', msg: 'deployed: ' + d.url, report: writeReport() }) : stopHuman('deploy', d.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl'], d.log);
+  };
+  if (mergedSha) { append(f, { kind: 'x_resume_merged', phase: 'deploy', sha: mergedSha }); return deployRemote(mergedSha, git(cwd, ['rev-parse', '--verify', '-q', branch]).stdout.trim()); }
   /** A call that spent its budget stops the run for a person: the same call would spend it again. */
   const stopBudget = (stage: string, role: string, over: string) => stopHuman(stage, role + ' call stopped: ' + over, 'escalation', ['.daylight/audit/' + run + '.jsonl']);
   if (handoff && !o.resume) withdraw('a new run started');
@@ -492,6 +510,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     if (g1) break;
     const g = await judge(); if (typeof g !== 'string') return g; if (g === 'approved') break;
   }
+  if (secretHit) return stopSecret(); // never merge or hand off a run whose state could not be saved
   const sat = cmd(['gate', 'satisfied', 'pr', '--tier', tier, '--head', head, ...(handoff ? ['--handoff'] : [])]);
   if (sat.status !== 0) return stopHuman('gate2', 'Gate 2 not satisfied (a human decision is needed): ' + sat.stdout, 'pr', ['.daylight/pr-body.md', '.daylight/trace.json', '.daylight/reviews/']);
   if (handoff) return handoffReady(); // GitHub owns the merge: nothing below runs
@@ -500,13 +519,10 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   if (baseCheckout.status !== 0) return stop('merge', 'could not check out the base branch: ' + baseCheckout.stderr.trim());
   const mg = await ph('merge', () => cmd(['pr', 'merge', '--branch', branch, '--tier', tier, '--base', o.base, ...(remote ? [] : ['--local'])]));
   if (mg.status !== 0) return stop('merge', mg.stderr);
-  if (cfg.deploy.target === 'remote') { // cloud: the deploy workflow on GitHub Actions deploys the merge commit; this machine only waits for it
+  if (cfg.deploy.target === 'remote') {
     const sha = git(cwd, ['rev-parse', '--verify', 'origin/' + o.base]).stdout.trim();
     if (!sha) return stop('deploy', 'merged, but origin/' + o.base + ' could not be read to find the merge commit');
-    const d = await ph('deploy', () => waitForDeploy(cwd, cfg, sha));
-    append(f, { kind: 'x_deploy_result', phase: 'deploy', ok: d.ok, head, sha, url: d.url, out: d.msg.slice(-300) });
-    await ph('reflect', () => cmd(['reflect', '--run', run]));
-    return d.ok ? finish({ ok: true, stage: 'done', msg: 'deployed: ' + d.url, report: writeReport() }) : stopHuman('deploy', d.msg, 'escalation', ['.daylight/audit/' + run + '.jsonl'], d.log);
+    return deployRemote(sha, head);
   }
   const dep = await ph('deploy', () => cmd(['deploy', '--head', head]));
   append(f, { kind: 'x_deploy_result', phase: 'deploy', ok: dep.status === 0, head, out: (dep.stdout + dep.stderr).slice(-300) });

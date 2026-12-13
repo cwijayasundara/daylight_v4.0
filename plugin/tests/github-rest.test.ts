@@ -26,6 +26,8 @@ test('findPr picks the open PR, else the most recently updated, and reports merg
   assert.match(g.args(), /api .*repos\/o\/r\/pulls\?head=o:feat\/x&state=all&per_page=100/);
   g.set('pulls', [pr(1, 'closed', '2026-01-01'), pr(3, 'closed', '2026-02-01', { merged_at: '2026-02-01' })]);
   assert.deepEqual(gh.findPr('b'), { ok: true, value: { number: 3, state: 'MERGED', url: 'https://github.com/o/r/pull/3', headSha: 'sha3' } });
+  g.set('pulls', [pr(4, 'closed', '2026-03-01', { merged_at: '2026-03-01', merge_commit_sha: 'm4' })]);
+  assert.equal((gh.findPr('b') as any).value.mergeSha, 'm4', 'a merged PR carries its merge commit');
   g.set('pulls', []);
   assert.deepEqual(gh.findPr('b'), { ok: true, value: undefined });
 }));
@@ -87,6 +89,15 @@ test('runsForCommit, failedLog and issue', () => withGh((g) => {
   g.set('issue', { title: 'T', body: null, number: 3, html_url: 'https://github.com/o/r/issues/3' });
   assert.deepEqual(gh.issue('https://github.com/o/r/issues/3'), { ok: true, value: { title: 'T', body: '', number: 3, url: 'https://github.com/o/r/issues/3' } });
   assert.match(g.args(), /repos\/o\/r\/issues\/3/);
+}));
+
+test('failedLog keeps every non-success job: cancelled, timed_out, action_required, startup_failure', () => withGh((g) => {
+  const gh = restGitHub(g.dir, 'o/r');
+  g.set('jobs', { jobs: ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'success', 'skipped'].map((c, i) => ({ id: 20 + i, conclusion: c })) });
+  g.set('log', 'x\n');
+  assert.equal(gh.failedLog('7').ok, true);
+  for (const id of [20, 21, 22, 23, 24]) assert.match(g.args(), new RegExp('actions/jobs/' + id + '/logs'));
+  for (const id of [25, 26]) assert.doesNotMatch(g.args(), new RegExp('actions/jobs/' + id + '/logs'));
 }));
 
 test('a missing repository is an error from every method', () => {

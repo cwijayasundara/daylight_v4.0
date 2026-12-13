@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { composeError, conflictMessage, portConflicts } from './compose.ts';
+import { composeError, conflictMessage, oneServiceError, portConflicts } from './compose.ts';
 
 const docker = () => process.env.DAYLIGHT_DOCKER || 'docker';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -12,6 +12,8 @@ export async function verifyDelivery(cwd: string, cfg: any): Promise<{ ok: boole
   if (d.target !== 'local' && d.target !== 'remote') return { ok: true, msg: 'no local deploy configured: nothing to run' };
   const compose = d.compose_file ?? 'docker-compose.yml', run = (a: string[]) => spawnSync(docker(), ['compose', '-f', compose, ...a], { cwd, encoding: 'utf8' });
   if (!existsSync(join(cwd, compose))) return { ok: false, msg: compose + ' does not exist: the delivery task must create it' };
+  const one = d.target === 'remote' ? oneServiceError(join(cwd, compose), compose) : undefined; // cloud: the deploy workflow builds one image
+  if (one) return { ok: false, msg: one };
   const job = d.mode === 'job';
   if (!job) {
     const held = portConflicts(cwd, compose, docker());

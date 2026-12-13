@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { auditFile, readEvents } from './lib/events.ts';
 
 export const git = (cwd: string, args: string[]) => spawnSync('git', ['-c', 'user.name=Daylight', '-c', 'user.email=daylight@local', ...args], { cwd, encoding: 'utf8' });
+/** git for a network call (push, fetch): no credential prompt, so a missing credential fails fast instead of hanging a headless run. */
+export const gitNet = (cwd: string, args: string[]) => spawnSync('git', ['-c', 'user.name=Daylight', '-c', 'user.email=daylight@local', ...args], { cwd, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
 /** Where this task started in THIS run (its x_task_start base), or '' when this run never started it. */
 function startedAt(cwd: string, id: string): string {
   try { return readEvents(auditFile(cwd)).filter((e) => e.kind === 'x_task_start' && e.task === id && e.base).pop()?.base ?? ''; } catch { return ''; }

@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { resolveConfig } from './config.ts';
 
 export type R<T> = { ok: true; value: T } | { ok: false; error: string };
-export interface PrInfo { number: number; state: 'OPEN' | 'CLOSED' | 'MERGED'; url: string; headSha: string }
+export interface PrInfo { number: number; state: 'OPEN' | 'CLOSED' | 'MERGED'; url: string; headSha: string; mergeSha?: string } // mergeSha: the merge commit, when merged (REST only)
 export interface RunInfo { id: string; name: string; status: string; conclusion: string | null; url: string; path?: string; headBranch?: string }
 export interface GitHub {
   findPr(branch: string): R<PrInfo | undefined>;
@@ -52,6 +52,8 @@ export function repoSlug(cwd: string, configured?: string): string | undefined {
 }
 
 const up = (s: unknown) => (s == null ? null : String(s).toUpperCase());
+/** Job conclusions whose logs explain a red run (not only 'failure': a cancelled or timed-out job is why a run is red too). */
+const RED_JOB = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure']);
 const NO_REPO = 'no GitHub repository: set github.repo in daylight.yaml';
 
 /** The GitHub REST API through `gh api` (no repository checkout or GraphQL needed). */
@@ -69,7 +71,7 @@ export function restGitHub(cwd: string, repo?: string): GitHub {
   const findPr = (branch: string): R<PrInfo | undefined> => needRepo((s) => api([`repos/${s}/pulls?head=${s.split('/')[0]}:${branch}&state=all&per_page=100`], (out) => {
     const prs: any[] = JSON.parse(out);
     const p = prs.find((x) => x.state === 'open') ?? [...prs].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
-    return p && { number: p.number, state: p.merged_at ? 'MERGED' : up(p.state) as PrInfo['state'], url: p.html_url, headSha: p.head?.sha ?? '' };
+    return p && { number: p.number, state: p.merged_at ? 'MERGED' : up(p.state) as PrInfo['state'], url: p.html_url, headSha: p.head?.sha ?? '', ...(p.merged_at && p.merge_commit_sha ? { mergeSha: String(p.merge_commit_sha) } : {}) };
   }));
   /** Resolve the branch's PR, then act on it. */
   const withPr = <T>(branch: string, fn: (s: string, p: PrInfo) => R<T>): R<T> => {
@@ -101,7 +103,7 @@ export function restGitHub(cwd: string, repo?: string): GitHub {
       return sts.ok ? ok({ headSha: p.headSha, rollup: [...runs.value, ...sts.value] }) : sts;
     }),
     runsForCommit: (sha) => needRepo((s) => api([`repos/${s}/actions/runs?head_sha=${sha}&per_page=100`], (out) => (JSON.parse(out).workflow_runs as any[]).map((x) => ({ id: String(x.id), name: x.name, status: x.status, conclusion: x.conclusion ?? null, url: x.html_url, path: x.path, headBranch: x.head_branch })))),
-    failedLog: (runId) => logs(runId, (j) => j.conclusion === 'failure'),
+    failedLog: (runId) => logs(runId, (j) => RED_JOB.has(String(j.conclusion))),
     jobLogs: (runId) => logs(runId, () => true),
     issue: (url) => {
       const m = url.match(/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)/);

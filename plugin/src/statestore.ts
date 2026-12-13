@@ -8,9 +8,10 @@ import { repoSlug } from './github.ts';
 import { secretHits } from './sensors.ts';
 
 export const STATE_PATHS = ['run-state.json', 'state.json', 'plan.json', 'inputs', 'escalations', 'stop', 'gate-request.md',
-  'audit', 'trace.json', 'reviews', 'pr-body.md', 'handoff.json', 'reports']; // relative to .daylight/
+  'audit', 'trace.json', 'reviews', 'pr-body.md', 'handoff.json', 'reports',
+  'state', 'lessons']; // relative to .daylight/; state/ holds the degraded-evaluator marker (loop.ts), lessons/ the reflect output
 const git = (cwd: string, args: string[], env: Record<string, string> = {}, input?: string) =>
-  spawnSync('git', ['-c', 'user.name=Daylight', '-c', 'user.email=daylight@local', ...args], { cwd, encoding: 'utf8', input, env: { ...process.env, ...env } });
+  spawnSync('git', ['-c', 'user.name=Daylight', '-c', 'user.email=daylight@local', ...args], { cwd, encoding: 'utf8', input, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } }); // a missing credential fails fast, never waits on a prompt
 const walk = (p: string): string[] => statSync(p).isDirectory() ? readdirSync(p).sort().flatMap((n) => walk(join(p, n))) : [p];
 const PARENT_FLAG = '-p'; // commit-tree parent (held in a constant: tests/agent.test.ts greps src for claude print-mode argument literals)
 const ref = (run: string) => 'refs/daylight-state/' + run;
@@ -20,13 +21,14 @@ export function stateRemote(cwd: string, cfg: any): string | undefined {
   const slug = repoSlug(cwd, cfg.github?.repo);
   return slug ? 'https://github.com/' + slug + '-daylight-state.git' : undefined;
 }
-function push(cwd: string, cfg: any, run: string): { ok: boolean; detail: string } {
+type Saved = { ok: boolean; detail: string; secret?: string }; // secret: the .daylight-relative file whose secret-like content blocked the push
+function push(cwd: string, cfg: any, run: string): Saved {
   const remote = stateRemote(cwd, cfg);
   if (!remote) return { ok: false, detail: 'no state remote configured' };
   const dl = join(cwd, '.daylight');
   const files = STATE_PATHS.map((p) => join(dl, p)).filter(existsSync).flatMap(walk);
   const hits = secretHits(files);
-  if (hits.length) return { ok: false, detail: 'secret-like content in ' + relative(dl, hits[0].slice(0, hits[0].lastIndexOf(':'))) + '; state not pushed' };
+  if (hits.length) { const file = relative(dl, hits[0].slice(0, hits[0].lastIndexOf(':'))); return { ok: false, secret: file, detail: 'secret-like content in ' + file + '; state not pushed' }; }
   const tmp = mkdtempSync(join(tmpdir(), 'daylight-idx-')), env = { GIT_INDEX_FILE: join(tmp, 'index') };
   try {
     for (const f of files) {
@@ -44,9 +46,9 @@ function push(cwd: string, cfg: any, run: string): { ok: boolean; detail: string
     return p.status === 0 ? { ok: true, detail: 'pushed run/' + run } : { ok: false, detail: 'push failed: ' + p.stderr.trim().slice(0, 300) };
   } finally { rmSync(tmp, { recursive: true, force: true }); }
 }
-export function saveState(cwd: string, cfg: any, run: string): { ok: boolean; detail: string } {
+export function saveState(cwd: string, cfg: any, run: string): Saved {
   if (cfg.runtime !== 'cloud') return { ok: true, detail: 'runtime is local; nothing to push' };
-  let r: { ok: boolean; detail: string };
+  let r: Saved;
   try { r = push(cwd, cfg, run); } catch (e: any) { r = { ok: false, detail: String(e?.message ?? e).slice(0, 300) }; }
   append(auditFile(cwd, run), { kind: 'x_state_push', phase: 'state', ok: r.ok, detail: r.detail }, run);
   return r;

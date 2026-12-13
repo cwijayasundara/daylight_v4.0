@@ -30,6 +30,15 @@ test('cloudPreflight refuses misconfigured cloud runs', () => {
   assert.match(cloudPreflight(two, cfg, { DAYLIGHT_RUN: 'r1' }).join(), /exactly one service/);
   assert.deepEqual(cloudPreflight(tmp(), cfg, { DAYLIGHT_RUN: 'r1' }), []); // missing compose is created later by delivery
 });
+test('cloudPreflight: a malformed compose file or a non-map services value is an error, not a throw', () => {
+  const cfg = { runtime: 'cloud', deploy: { target: 'remote', mode: 'service', compose_file: 'docker-compose.yml' } };
+  const bad = repoWithCompose('services:\n  app: [unclosed\n');
+  let errs: string[] = [];
+  assert.doesNotThrow(() => { errs = cloudPreflight(bad, cfg, { DAYLIGHT_RUN: 'r1' }); });
+  assert.match(errs.join(), /docker-compose\.yml is not valid YAML/);
+  assert.match(cloudPreflight(repoWithCompose('services:\n  - app\n'), cfg, { DAYLIGHT_RUN: 'r1' }).join(), /services in docker-compose\.yml must be a map .*a list/);
+  assert.match(cloudPreflight(repoWithCompose('services: web\n'), cfg, { DAYLIGHT_RUN: 'r1' }).join(), /must be a map .*string/);
+});
 test('doctor warns when CLAUDE_CODE_REMOTE is set but runtime is local', () => {
   const d = tmp(); put(d, 'daylight.yaml', MIN_YAML);
   assert.match(doctor(d, { CLAUDE_CODE_REMOTE: 'true' } as any).warning ?? '', /CLAUDE_CODE_REMOTE is set but runtime is local/);

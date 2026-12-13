@@ -80,6 +80,20 @@ test('delivery: target remote runs the compose check like local', async () => {
   assert.equal(r.ok, false); assert.match(r.msg, /docker-compose\.yml does not exist/);
 });
 
+test('delivery: target remote refuses a compose file with more than one service, before docker runs', async () => {
+  const d = tmp(), log = join(d, 'docker.log');
+  put(d, 'docker-compose.yml', 'services:\n  app:\n    build: .\n  db:\n    image: postgres\n');
+  const docker = put(d, 'docker-stub', '#!/bin/bash\necho "$@" >> ' + log + '\n'); chmodSync(docker, 0o755);
+  const old = process.env.DAYLIGHT_DOCKER; process.env.DAYLIGHT_DOCKER = docker;
+  try {
+    const r = await verifyDelivery(d, { deploy: { target: 'remote' } });
+    assert.equal(r.ok, false); assert.match(r.msg, /exactly one service \(found 2\)/);
+    assert.equal(existsSync(log), false, 'docker never ran');
+    put(d, 'docker-compose.yml', 'services:\n  - app\n');
+    assert.match((await verifyDelivery(d, { deploy: { target: 'remote' } })).msg, /must be a map/);
+  } finally { if (old === undefined) delete process.env.DAYLIGHT_DOCKER; else process.env.DAYLIGHT_DOCKER = old; }
+});
+
 const show = (r: any) => JSON.stringify(r.res) + '\n' + String(r.err).slice(-2000);
 
 test('cloud pipeline: merge through REST, then the deploy workflow URL; no docker deploy on the VM', () => {
@@ -100,6 +114,39 @@ test('cloud pipeline: a red deploy workflow stops at deploy with the failed log 
   const req = join(f.d, '.daylight/gate-request.md'); assert.ok(existsSync(req));
   assert.match(readFileSync(req, 'utf8'), /Permission denied on Cloud Run service app/);
   assert.equal(events(f.d, 'e1').find((e) => e.kind === 'x_deploy_result')?.ok, false);
+});
+
+test('cloud pipeline: after a red deploy, resume finds the merged PR and waits for its deploy again; no second merge', () => {
+  const f = cloudFixture(); const r = f.run([], 'e1', { STUB_DEPLOY: 'failure' });
+  assert.equal(r.res.stage, 'deploy', show(r));
+  const req = readFileSync(join(f.d, '.daylight/gate-request.md'), 'utf8');
+  assert.match(req, /re-run the failed deploy workflow on GitHub/); assert.match(req, /run prd\.md --resume/);
+  const sha = sh(f.bare, 'git rev-parse main').stdout.trim();
+  const r2 = f.run(['--resume']);
+  assert.equal(r2.res.stage, 'done', show(r2)); assert.match(r2.res.msg, /https:\/\/app-abc\.a\.run\.app/);
+  assert.equal((f.ghLog().match(/--method PUT .*pulls\/1\/merge/g) ?? []).length, 1, 'merged once');
+  assert.equal(sh(f.bare, 'git rev-parse main').stdout.trim(), sha, 'main did not move');
+  const dep = events(f.d, 'e1').filter((e) => e.kind === 'x_deploy_result').at(-1);
+  assert.deepEqual([dep?.ok, dep?.sha], [true, sha]);
+  assert.ok(events(f.d, 'e1').some((e) => e.kind === 'x_resume_merged' && e.sha === sha));
+});
+
+test('cloud pipeline: done needs the FINAL state save, not any earlier one', () => {
+  const f = cloudFixture(); const r = f.run([], 'e1', { STUB_BREAK_STATE: f.state });
+  assert.equal(r.res.ok, false, show(r)); assert.equal(r.res.stage, 'state', show(r));
+  assert.match(r.res.msg, /run state could not be saved to the state repo/);
+  assert.ok(events(f.d, 'e1').some((e) => e.kind === 'x_state_push' && e.ok === true), 'earlier saves had succeeded');
+});
+
+test('cloud pipeline: secret-like content in the state copy stops the run for a human, naming the file', () => {
+  const f = cloudFixture(); put(f.d, '.daylight/reports/leak.md', 'key AKIA' + 'ABCDEFGHIJKLMNOP\n');
+  const r = f.run(['--stop-after', 'plan']);
+  assert.equal(r.res.ok, false, show(r)); assert.equal(r.res.stage, 'state', show(r));
+  assert.match(r.res.msg, /secret-like content in \.daylight\/reports\/leak\.md/);
+  assert.equal(f.count('plan'), 0, 'the run stopped at the first save, before the plan');
+  const req = readFileSync(join(f.d, '.daylight/gate-request.md'), 'utf8');
+  assert.match(req, /\.daylight\/reports\/leak\.md/); assert.match(req, /--resume/);
+  assert.equal(sh(f.state, 'git branch --list').stdout.trim(), '', 'nothing pushed to the state repo');
 });
 
 test('cloud pipeline: a state repo that never takes a push is never done (Review Focus 2)', () => {

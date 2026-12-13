@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmp, put, events } from './helpers.ts';
 import { STATE_PATHS, stateRemote, saveState, restoreState } from '../src/statestore.ts';
@@ -10,7 +10,7 @@ const sh = (cwd: string, ...a: string[]) => spawnSync('git', a, { cwd, encoding:
 const repo = () => { const d = tmp(); sh(d, 'init', '-q'); sh(d, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'); return d; };
 const bare = () => { const d = tmp(); sh(d, 'init', '-q', '--bare'); return d; };
 const cloud = (remote: string) => ({ runtime: 'cloud', state: { remote } });
-const FILES = ['run-state.json', 'state.json', 'plan.json', 'inputs/a.md', 'escalations/e.json', 'stop', 'gate-request.md', 'audit/old.txt', 'trace.json', 'reviews/r.md', 'pr-body.md', 'handoff.json', 'reports/x.md'];
+const FILES = ['run-state.json', 'state.json', 'plan.json', 'inputs/a.md', 'escalations/e.json', 'stop', 'gate-request.md', 'audit/old.txt', 'trace.json', 'reviews/r.md', 'pr-body.md', 'handoff.json', 'reports/x.md', 'state/degraded', 'lessons/r1.json'];
 const fill = (d: string) => { for (const f of FILES) put(d, '.daylight/' + f, 'content of ' + f); put(d, '.daylight/run.lock', 'lock'); put(d, '.daylight/sensors/x', 'cache'); };
 process.env.DAYLIGHT_RUN = 'r1';
 
@@ -49,6 +49,7 @@ test('secret-like content blocks the push', () => {
   const d = repo(), b = bare(); fill(d); put(d, '.daylight/reports/leak.md', 'key AKIA' + 'ABCDEFGHIJKLMNOP');
   const r = saveState(d, cloud(b), 'r1');
   assert.equal(r.ok, false); assert.match(r.detail, /secret-like content in .*leak\.md; state not pushed/);
+  assert.equal(r.secret, 'reports/leak.md', 'the hit names the file so the run can stop for a human');
   assert.equal(sh(b, 'branch', '--list').stdout.trim(), '');
 });
 test('unreachable remote returns ok:false, audits, does not throw', () => {
@@ -67,6 +68,19 @@ test('restore into a fresh clone; unknown run is not restored', () => {
   assert.equal(existsSync(join(c, '.daylight/run.lock')), false);
   const u = restoreState(repo(), cloud(b), 'zzz');
   assert.deepEqual([u.ok, u.restored], [true, false]);
+});
+test('every state git call runs with GIT_TERMINAL_PROMPT=0 (a missing credential fails fast)', () => {
+  const d = repo(), b = bare(), c = repo(), bin = tmp(), log = join(bin, 'git.log'); fill(d);
+  const real = spawnSync('bash', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  put(bin, 'git', '#!/bin/bash\necho "$GIT_TERMINAL_PROMPT $*" >> ' + log + '\nexec ' + real + ' "$@"\n'); chmodSync(join(bin, 'git'), 0o755);
+  const old = process.env.PATH; process.env.PATH = bin + ':' + old;
+  try {
+    assert.equal(saveState(d, cloud(b), 'r1').ok, true);
+    assert.equal(restoreState(c, cloud(b), 'r1').restored, true);
+  } finally { process.env.PATH = old; }
+  const calls = readFileSync(log, 'utf8').trim().split('\n');
+  for (const k of ['ls-remote', 'fetch', 'push']) assert.ok(calls.some((l) => l.includes(' ' + k + ' ')), 'a ' + k + ' call was made');
+  assert.deepEqual(calls.filter((l) => !l.startsWith('0 ')), [], 'every call had GIT_TERMINAL_PROMPT=0');
 });
 test('stateRemote prefers config, else derives from the repo slug', () => {
   assert.equal(stateRemote(repo(), { state: { remote: 'X' } }), 'X');

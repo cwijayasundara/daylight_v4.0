@@ -44,7 +44,9 @@ export async function approve(cwd: string, cfg: any, gate: 'design' | 'pr', o: {
   if (!existsSync(rsFile(cwd))) return { ok: false, steps: [], error: 'no restored state: resume the run in a cloud session first' };
   const r = await decideAndFinish(cwd, cfg, gate, o);
   const s = saveState(cwd, cfg, runState(cwd).run);
-  return s.ok ? r : { ...r, steps: [...r.steps, 'state: not saved to the state repo: ' + s.detail] };
+  if (s.ok) return r;
+  const why = 'state: not saved to the state repo: ' + s.detail; // a decision a fresh VM cannot see is not done
+  return { ...r, ok: false, steps: [...r.steps, why], error: r.error ? r.error + '; ' + why : why };
 }
 async function decideAndFinish(cwd: string, cfg: any, gate: 'design' | 'pr', o: { feedback?: string; resume?: boolean; force?: boolean }): Promise<Approved> {
   const rs = bindRun(cwd), steps: string[] = [], dir = join(cwd, cfg.design_dir);
@@ -74,7 +76,10 @@ async function decideAndFinish(cwd: string, cfg: any, gate: 'design' | 'pr', o: 
   if (!sat.ok) return { ok: false, steps, error: 'Gate 2 not satisfied: ' + sat.missing.join('; ') };
   steps.push('satisfied: ' + tier + ' tier');
   if (git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim() !== base) git(cwd, ['checkout', '-q', base]); // a remote merge fast-forwards the checked-out base
-  if (git(cwd, ['merge-base', '--is-ancestor', head, base]).status === 0) steps.push('merge: already on ' + base);
+  const { mergedPrSha } = await import('./remotedeploy.ts');
+  const merged = cfg.deploy.target === 'remote' ? mergedPrSha(cwd, cfg, branch) : undefined; // a retry after a failed deploy: GitHub squash-merged it already
+  if (merged) steps.push('merge: already merged on GitHub as ' + merged.slice(0, 7));
+  else if (git(cwd, ['merge-base', '--is-ancestor', head, base]).status === 0) steps.push('merge: already on ' + base);
   else {
     const remote = git(cwd, ['remote']).stdout.trim() !== '';
     const m: any = await mergePr(cwd, cfg, { branch, tier, local: !remote, base });
@@ -84,7 +89,7 @@ async function decideAndFinish(cwd: string, cfg: any, gate: 'design' | 'pr', o: 
   if (readEvents(auditFile(cwd)).some((e) => e.kind === 'x_deploy_result' && e.ok === true && e.head === head)) steps.push('deploy: already deployed ' + head.slice(0, 7));
   else if (cfg.deploy.target === 'remote') { // cloud: the deploy workflow deploys the merge commit; never a local docker deploy
     const { waitForDeploy } = await import('./remotedeploy.ts');
-    const sha = git(cwd, ['rev-parse', '--verify', 'origin/' + base]).stdout.trim();
+    const sha = merged ?? git(cwd, ['rev-parse', '--verify', 'origin/' + base]).stdout.trim();
     if (!sha) return { ok: false, steps, error: 'merged, but origin/' + base + ' could not be read to find the merge commit' };
     const d = await waitForDeploy(cwd, cfg, sha);
     append(auditFile(cwd), { kind: 'x_deploy_result', phase: 'deploy', ok: d.ok, head, sha, url: d.url, out: d.msg.slice(-300) });

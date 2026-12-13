@@ -24,6 +24,16 @@ export function hostPorts(yamlText: string): number[] {
   return [...out];
 }
 
+/** The cloud rule (one service, one image): why the compose file at `path` breaks it, or undefined. Unparseable YAML and a services value that is not a map are errors, never throws. */
+export function oneServiceError(path: string, label = path): string | undefined {
+  let doc: any;
+  try { doc = parse(readFileSync(path, 'utf8')); } catch (e) { return 'runtime cloud: ' + label + ' is not valid YAML: ' + String((e as Error).message).split('\n')[0]; }
+  const s = doc?.services;
+  if (s != null && (typeof s !== 'object' || Array.isArray(s))) return 'runtime cloud: services in ' + label + ' must be a map of service names (got ' + (Array.isArray(s) ? 'a list' : typeof s) + ')';
+  const n = Object.keys(s ?? {}).length;
+  return n === 1 ? undefined : 'runtime cloud: compose file must define exactly one service (found ' + n + ')';
+}
+
 /** Containers from OTHER projects already publishing one of this compose file's host ports. Empty when docker cannot answer. */
 export function portConflicts(cwd: string, composeFile: string, docker: string): { port: number; name: string; dir: string }[] {
   const path = join(cwd, composeFile);

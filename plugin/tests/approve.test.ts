@@ -99,6 +99,29 @@ test('cloud: approve pr merges through REST, then waits for the deploy workflow;
   assert.equal(events(f.d, 'e1').filter((e) => e.kind === 'x_deploy_result').at(-1)?.url, 'https://app-abc.a.run.app');
 });
 
+test('cloud: approve pr after a failed deploy waits for the merged PR deploy again instead of merging twice', () => {
+  const f = cloudFixture(cloudHumanPr);
+  assert.equal(f.run().res.stage, 'gate2');
+  const a = f.dl(['approve', 'pr'], 'e1', { STUB_DEPLOY: 'failure' }); assert.equal(a.code, 1, a.out + a.err);
+  assert.match(JSON.parse(a.out).error, /deploy failed/);
+  const sha = sh(f.bare, 'git rev-parse main').stdout.trim();
+  const b = f.dl(['approve', 'pr']); assert.equal(b.code, 0, b.out + b.err);
+  const steps: string[] = JSON.parse(b.out).steps;
+  assert.ok(steps.some((s) => s === 'merge: already merged on GitHub as ' + sha.slice(0, 7)), steps.join('\n'));
+  assert.ok(steps.some((s) => /^deploy: https:\/\/app-abc\.a\.run\.app/.test(s)), steps.join('\n'));
+  assert.equal((f.ghLog().match(/--method PUT .*pulls\/1\/merge/g) ?? []).length, 1, 'merged once');
+  assert.equal(events(f.d, 'e1').filter((e) => e.kind === 'x_deploy_result').at(-1)?.sha, sha);
+});
+
+test('cloud: approve reports ok:false when the decision could not be saved to the state repo', () => {
+  const f = cloudFixture(cloudHumanPr);
+  assert.equal(f.run().res.stage, 'gate2');
+  sh(f.state, 'mv objects objects.gone'); // the state repo stops taking pushes
+  const a = f.dl(['approve', 'pr']); assert.equal(a.code, 1, a.out + a.err);
+  const out = JSON.parse(a.out);
+  assert.equal(out.ok, false); assert.match(out.error, /state: not saved to the state repo/);
+});
+
 test('cloud: approve without restored run state is refused', () => {
   const f = cloudFixture(cloudHumanPr);
   assert.equal(f.run().res.stage, 'gate2');

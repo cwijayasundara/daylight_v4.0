@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmp, PLUGIN, events } from './helpers.ts';
 import { fixture, sh } from './pipelinelib.ts';
@@ -15,8 +15,8 @@ const cloudFixture = (runtime: 'cloud' | 'local') => {
   return { ...f, state, origin };
 };
 /** The pipeline in any checkout (a fresh clone too), with the fixture's stubs. */
-const runIn = (f: ReturnType<typeof cloudFixture>, cwd: string, args: string[]) => {
-  const env: Record<string, string> = { ...process.env, DAYLIGHT_RUN: 'e1', DAYLIGHT_CLAUDE: join(f.aux, 'claude-stub.cjs'), DAYLIGHT_DOCKER: join(f.aux, 'docker-stub'), STUB_LOG: join(f.aux, 'calls.log'), STUB_CLI: join(PLUGIN, 'src/cli.ts') } as any;
+const runIn = (f: ReturnType<typeof cloudFixture>, cwd: string, args: string[], extra: Record<string, string> = {}) => {
+  const env: Record<string, string> = { ...process.env, ...extra, DAYLIGHT_RUN: 'e1', DAYLIGHT_CLAUDE: join(f.aux, 'claude-stub.cjs'), DAYLIGHT_DOCKER: join(f.aux, 'docker-stub'), STUB_LOG: join(f.aux, 'calls.log'), STUB_CLI: join(PLUGIN, 'src/cli.ts') } as any;
   delete env.NODE_TEST_CONTEXT; delete env.DAYLIGHT_AUDIT_ROOT;
   const r = spawnSync('node', [join(PLUGIN, 'src/cli.ts'), 'run', 'prd.md', '--agents', ...args], { cwd, env, encoding: 'utf8', timeout: 240000 });
   let res: any = {}; try { res = JSON.parse(r.stdout.trim().split('\n').pop()!); } catch { /* keep empty */ }
@@ -33,13 +33,23 @@ test('cloud: a run stopped after plan has its state and run branch pushed', () =
   assert.ok(events(f.d, 'e1').some((e) => e.kind === 'x_branch_push' && e.ok === true));
 });
 
+/** A git on PATH that logs GIT_TERMINAL_PROMPT with its arguments, then runs the real git. */
+const promptLoggingGit = () => {
+  const bin = tmp(), log = join(bin, 'git.log'), real = sh(bin, 'command -v git').stdout.trim();
+  writeFileSync(join(bin, 'git'), '#!/bin/bash\necho "${GIT_TERMINAL_PROMPT:-unset} $*" >> ' + log + '\nexec ' + real + ' "$@"\n'); chmodSync(join(bin, 'git'), 0o755);
+  return { env: { PATH: bin + ':' + process.env.PATH }, lines: (re: RegExp) => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter((l) => re.test(l)) : []) };
+};
+
 test('cloud: a fresh clone with no .daylight resumes the run from the state repo and origin', () => {
-  const f = cloudFixture('cloud');
-  assert.equal(runIn(f, f.d, ['--stop-after', 'plan']).res.stage, 'plan');
+  const f = cloudFixture('cloud'), g = promptLoggingGit();
+  assert.equal(runIn(f, f.d, ['--stop-after', 'plan'], g.env).res.stage, 'plan');
   const c = tmp(); sh(c, 'git clone -q ' + f.origin + ' .');
   assert.equal(existsSync(join(c, '.daylight')), false);
   assert.notEqual(sh(c, 'git show-ref --verify --quiet refs/heads/daylight/run-e1').status, 0);
-  const r = runIn(f, c, ['--resume', '--stop-after', 'inner']);
+  const r = runIn(f, c, ['--resume', '--stop-after', 'inner'], g.env);
+  const net = [...g.lines(/ push -q origin daylight\/run-e1$/), ...g.lines(/ fetch -q origin daylight\/run-e1:daylight\/run-e1$/)];
+  assert.ok(g.lines(/ push -q origin daylight\/run-e1$/).length && g.lines(/ fetch -q origin daylight\/run-e1:/).length, 'run-branch push and fetch were made');
+  assert.deepEqual(net.filter((l) => !l.startsWith('0 ')), [], 'run-branch push/fetch run with GIT_TERMINAL_PROMPT=0');
   assert.doesNotMatch(r.res.msg ?? '', /no run "e1" to resume|run branch is missing/, show(r));
   assert.equal(r.res.stage, 'inner', show(r));
   assert.equal(f.count('design'), 1, 'design is not redone'); assert.equal(f.count('plan'), 1, 'plan is not redone');

@@ -7,6 +7,12 @@ const sleep = (s: number) => new Promise((r) => setTimeout(r, s * 1000));
 /** The last DAYLIGHT_URL= value in a log; a line echoing an unexpanded variable does not count. */
 const lastUrl = (log: string) => [...log.matchAll(URL_LINE)].map((m) => m[1].replace(/["']+$/, '')).filter((u) => !u.startsWith('$')).at(-1);
 
+/** The merge commit of the branch's pull request when GitHub already merged it; undefined when it is not merged or cannot be read. */
+export function mergedPrSha(cwd: string, cfg: any, branch: string): string | undefined {
+  const p = restGitHub(cwd, cfg.github?.repo).findPr(branch);
+  return p.ok && p.value?.state === 'MERGED' ? p.value.mergeSha : undefined;
+}
+
 /** Waits for the run of deploy.remote.workflow on mergeSha: none within ci.appear_s, red, no URL or past deploy.remote.timeout_s is not ok. */
 export async function waitForDeploy(cwd: string, cfg: any, mergeSha: string): Promise<{ ok: boolean; url?: string; msg: string; log?: string }> {
   const { workflow, timeout_s } = cfg.deploy.remote, appear_s = Number(cfg.ci.appear_s), poll_s = pollSeconds(cfg);
