@@ -9,7 +9,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export async function verifyDelivery(cwd: string, cfg: any): Promise<{ ok: boolean; msg: string }> {
   const d = cfg.deploy ?? {};
-  if (d.target !== 'local') return { ok: true, msg: 'no local deploy configured: nothing to run' };
+  if (d.target !== 'local' && d.target !== 'remote') return { ok: true, msg: 'no local deploy configured: nothing to run' };
   const compose = d.compose_file ?? 'docker-compose.yml', run = (a: string[]) => spawnSync(docker(), ['compose', '-f', compose, ...a], { cwd, encoding: 'utf8' });
   if (!existsSync(join(cwd, compose))) return { ok: false, msg: compose + ' does not exist: the delivery task must create it' };
   const job = d.mode === 'job';

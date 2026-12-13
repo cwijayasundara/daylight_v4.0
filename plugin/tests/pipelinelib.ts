@@ -49,3 +49,52 @@ export function remoteFixture(ciSequence: (string | { name: string; conclusion: 
   const ghLog = () => (existsSync(join(aux, 'gh.log')) ? readFileSync(join(aux, 'gh.log'), 'utf8') : '');
   return { ...f, run, bare, body, ghLog, ghAux: aux };
 }
+
+/** gh api for runtime: cloud. Pull requests, check runs (always green), a squash merge into the bare main, and for the merge commit a ci run plus a
+ *  deploy-cloudrun.yml run (STUB_DEPLOY: success or failure) whose job log prints DAYLIGHT_URL= on success. */
+export const REST_GH_STUB = String.raw`#!/usr/bin/env node
+const fs = require('fs'), cp = require('child_process'), path = require('path');
+const a = process.argv.slice(2), aux = process.env.STUB_GH_DIR, bare = process.env.STUB_GH_BARE, dep = process.env.STUB_DEPLOY || 'success';
+fs.appendFileSync(path.join(aux, 'gh.log'), a.join(' ') + '\n');
+const git = (args, cwd) => cp.spawnSync('git', ['-c', 'user.name=g', '-c', 'user.email=g@g', ...args], { cwd, encoding: 'utf8' });
+const out = (v) => console.log(JSON.stringify(v)), die = (m) => { out({ message: m }); process.stderr.write('gh: ' + m + '\n'); process.exit(1); };
+const sf = path.join(aux, 'rest.json'), s = fs.existsSync(sf) ? JSON.parse(fs.readFileSync(sf, 'utf8')) : {}, keep = () => fs.writeFileSync(sf, JSON.stringify(s));
+const field = (k) => { for (let i = 0; i < a.length - 1; i++) if ((a[i] === '-f' || a[i] === '-F') && a[i + 1].startsWith(k + '=')) return a[i + 1].slice(k.length + 1); };
+const method = a.includes('--method') ? a[a.indexOf('--method') + 1] : 'GET', p = a.find((x) => x.startsWith('repos/')) || '';
+const remoteHead = (b) => git(['--git-dir', bare, 'rev-parse', 'refs/heads/' + b]).stdout.trim();
+const RUN = 'https://github.com/o/r/actions/runs/', body = () => { const b = field('body'); if (b) fs.copyFileSync(b.slice(1), path.join(aux, 'pr-body.md')); };
+const pr = () => ({ number: 1, state: s.merged ? 'closed' : 'open', merged_at: s.merged ? '2026-12-13' : null, updated_at: '2026-12-13', html_url: 'https://github.com/o/r/pull/1', head: { sha: remoteHead(s.branch) } });
+let m;
+if (method === 'POST' && /^repos\/o\/r\/pulls$/.test(p)) { s.branch = field('head'); keep(); body(); out({ html_url: 'https://github.com/o/r/pull/1' }); }
+else if (/^repos\/o\/r\/pulls\?/.test(p)) out(s.branch ? [pr()] : []);
+else if (method === 'PATCH') { body(); out({}); }
+else if (method === 'PUT' && /pulls\/1\/merge$/.test(p)) {
+  if (field('sha') !== remoteHead(s.branch)) die('Head branch was modified. Review and try the merge again.');
+  const w = fs.mkdtempSync(path.join(aux, 'merge-'));
+  for (const x of [['clone', '-q', bare, '.'], ['merge', '-q', '--squash', 'origin/' + s.branch], ['commit', '-qm', 'squash ' + s.branch], ['push', '-q', 'origin', 'main']]) { const r = git(x, w); if (r.status !== 0) die(r.stderr); }
+  s.merged = remoteHead('main'); keep(); out({ merged: true, sha: s.merged });
+}
+else if (/\/check-runs/.test(p)) out({ check_runs: [{ name: 'test', status: 'completed', conclusion: 'success', html_url: RUN + '7' }] });
+else if (/\/status$/.test(p)) out({ statuses: [] });
+else if ((m = p.match(/actions\/runs\?head_sha=(\w+)/))) {
+  const ci = { id: 7, name: 'ci', status: 'completed', conclusion: 'success', html_url: RUN + '7', path: '.github/workflows/ci.yml', head_branch: 'x' };
+  out({ workflow_runs: m[1] === s.merged ? [{ ...ci, id: 8, html_url: RUN + '8' }, { id: 9, name: 'deploy', status: 'completed', conclusion: dep, html_url: RUN + '9', path: '.github/workflows/deploy-cloudrun.yml', head_branch: 'main' }] : [ci] });
+}
+else if ((m = p.match(/actions\/runs\/(\d+)\/jobs/))) out({ jobs: [{ id: Number(m[1]) * 10 + 1, conclusion: m[1] === '9' ? dep : 'success' }] });
+else if (/actions\/jobs\/91\/logs/.test(p)) process.stdout.write(dep === 'success' ? '2026-12-13T00:00:00Z Run echo "DAYLIGHT_URL=$URL"\n2026-12-13T00:00:01Z DAYLIGHT_URL=https://app-abc.a.run.app\n' : '2026-12-13T00:00:00Z deploying\n2026-12-13T00:00:01Z ERROR: Permission denied on Cloud Run service app\n');
+else die('rest gh stub: unexpected ' + a.join(' '));
+`;
+
+/** fixture() in runtime: cloud with deploy.target remote, a bare origin, a state repo (stateRemote overrides it) and the REST gh stub. */
+export function cloudFixture(patchYaml: (y: string) => string = (y) => y, stateRemote?: string) {
+  const state = tmp(); sh(state, 'git init -q --bare');
+  const f = fixture(false, (y) => patchYaml(y.replace('target: local', 'target: remote\n  mode: service\n  remote: { workflow: deploy-cloudrun.yml, timeout_s: 5 }') + 'runtime: cloud\nstate:\n  remote: ' + (stateRemote ?? state) + '\ngithub:\n  repo: o/r\nci: { poll_s: 0, appear_s: 0 }\n'));
+  const bare = tmp(), aux = tmp();
+  sh(bare, 'git init -q --bare -b main'); sh(f.d, 'git remote add origin ' + bare + ' && git push -q origin main');
+  const gh = put(aux, 'gh-stub.cjs', REST_GH_STUB); chmodSync(gh, 0o755);
+  const ghEnv = { DAYLIGHT_GH: gh, STUB_GH_DIR: aux, STUB_GH_BARE: bare };
+  const run = (args: string[] = [], id = 'e1', extra: Record<string, string> = {}) => f.run(args, id, { ...ghEnv, ...extra });
+  const dl = (args: string[], id = 'e1', extra: Record<string, string> = {}) => f.dl(args, id, { ...ghEnv, ...extra });
+  const read = (p: string) => (existsSync(p) ? readFileSync(p, 'utf8') : '');
+  return { ...f, run, dl, bare, state, ghLog: () => read(join(aux, 'gh.log')), dockerLog: () => read(join(f.aux, 'docker.log')) };
+}

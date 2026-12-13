@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmp, events } from './helpers.ts';
-import { fixture, sh, PRD } from './pipelinelib.ts';
+import { fixture, sh, PRD, cloudFixture } from './pipelinelib.ts';
 import { requestHuman } from '../src/notify.ts';
 import { append, auditFile } from '../src/lib/events.ts';
 
@@ -84,4 +84,25 @@ test('reject needs feedback', () => {
   const f = fixture(false, humanDesign);
   f.run(['--stop-after', 'plan']);
   assert.notEqual(f.dl(['reject', 'design']).code, 0);
+});
+
+const cloudHumanPr = (y: string) => humanPr(y);
+test('cloud: approve pr merges through REST, then waits for the deploy workflow; no docker deploy', () => {
+  const f = cloudFixture(cloudHumanPr);
+  const r = f.run(); assert.equal(r.res.stage, 'gate2', JSON.stringify(r.res) + r.err);
+  const a = f.dl(['approve', 'pr']); assert.equal(a.code, 0, a.out + a.err);
+  const steps: string[] = JSON.parse(a.out).steps;
+  assert.deepEqual(steps.map((s) => s.split(':')[0]), ['decide', 'satisfied', 'merge', 'deploy', 'reflect']);
+  assert.match(steps[3], /https:\/\/app-abc\.a\.run\.app/);
+  assert.match(f.ghLog(), /--method PUT .*pulls\/1\/merge/);
+  assert.doesNotMatch(f.dockerLog(), /compose .*up -d/);
+  assert.equal(events(f.d, 'e1').filter((e) => e.kind === 'x_deploy_result').at(-1)?.url, 'https://app-abc.a.run.app');
+});
+
+test('cloud: approve without restored run state is refused', () => {
+  const f = cloudFixture(cloudHumanPr);
+  assert.equal(f.run().res.stage, 'gate2');
+  sh(f.d, 'rm .daylight/run-state.json');
+  const a = f.dl(['approve', 'pr']); assert.equal(a.code, 1);
+  assert.equal(JSON.parse(a.out).error, 'no restored state: resume the run in a cloud session first');
 });

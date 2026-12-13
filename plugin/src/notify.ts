@@ -6,10 +6,10 @@ import { append, auditFile } from './lib/events.ts';
 
 const q = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
 /** Writes .daylight/gate-request.md (what is waiting, the evidence, the one command to run) and sends a notification. A notification failure never fails the run. */
-export function requestHuman(cwd: string, cfg: any, o: { gate: 'design' | 'pr' | 'escalation'; subject: string; evidence: string[]; command: string; head?: string }): string {
+export function requestHuman(cwd: string, cfg: any, o: { gate: 'design' | 'pr' | 'escalation'; subject: string; evidence: string[]; command: string; head?: string; detail?: string }): string {
   const file = join(cwd, '.daylight/gate-request.md');
   mkdirSync(join(cwd, '.daylight'), { recursive: true });
-  writeFileSync(file, '# ' + o.subject + '\n\nGate: ' + o.gate + '\n\n## Evidence\n' + (o.evidence.map((e) => '- ' + e).join('\n') || '- (none)') + '\n\n## To decide\n\n```\n' + o.command + '\n```\n');
+  writeFileSync(file, '# ' + o.subject + '\n\nGate: ' + o.gate + '\n\n## Evidence\n' + (o.evidence.map((e) => '- ' + e).join('\n') || '- (none)') + '\n' + (o.detail ? '\n## Log\n\n```\n' + o.detail + '\n```\n' : '') + '\n## To decide\n\n```\n' + o.command + '\n```\n');
   append(auditFile(cwd), { kind: 'x_gate_request', phase: o.gate, gate: o.gate, subject: o.subject, file, ...(o.head ? { head: o.head } : {}) });
   if (process.env.DAYLIGHT_NOTIFY === 'off') return file;
   const custom = String(cfg?.notify?.command ?? '').trim();

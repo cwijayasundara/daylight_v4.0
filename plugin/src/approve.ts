@@ -1,4 +1,4 @@
-// Reuses: gate.decide/prSatisfied, pr.mergePr, deploy.deploy, reflect.reflect. Glue: one human command per gate that records the decision and finishes what the run was waiting for.
+// Reuses: gate.decide/prSatisfied, pr.mergePr, deploy.deploy, remotedeploy.waitForDeploy, statestore.saveState, reflect.reflect. Glue: one human command per gate that records the decision and finishes what the run was waiting for.
 import { existsSync, readFileSync, writeFileSync, openSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ import { git } from './worktree.ts';
 import { classify } from './tiers.ts';
 import { append, auditFile, readEvents } from './lib/events.ts';
 import { liveRunLock } from './pipeline.ts';
+import { saveState } from './statestore.ts';
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), 'cli.ts');
 const rsFile = (cwd: string) => join(cwd, '.daylight/run-state.json');
@@ -36,7 +37,16 @@ function resumeRun(cwd: string, rs: any): string {
   spawn('node', [CLI, 'run', rs.prd, '--resume', '--agents'], { cwd, detached: true, stdio: ['ignore', log, log], env: { ...process.env, DAYLIGHT_RUN: rs.run } }).unref();
   return 'resume: started (log .daylight/run-' + rs.run + '.log)';
 }
-export async function approve(cwd: string, cfg: any, gate: 'design' | 'pr', o: { feedback?: string; resume?: boolean; force?: boolean } = {}): Promise<{ ok: boolean; steps: string[]; error?: string }> {
+type Approved = { ok: boolean; steps: string[]; error?: string };
+/** In cloud runtime the decision needs the restored run state, and the state is saved again afterwards. */
+export async function approve(cwd: string, cfg: any, gate: 'design' | 'pr', o: { feedback?: string; resume?: boolean; force?: boolean } = {}): Promise<Approved> {
+  if (cfg.runtime !== 'cloud') return decideAndFinish(cwd, cfg, gate, o);
+  if (!existsSync(rsFile(cwd))) return { ok: false, steps: [], error: 'no restored state: resume the run in a cloud session first' };
+  const r = await decideAndFinish(cwd, cfg, gate, o);
+  const s = saveState(cwd, cfg, runState(cwd).run);
+  return s.ok ? r : { ...r, steps: [...r.steps, 'state: not saved to the state repo: ' + s.detail] };
+}
+async function decideAndFinish(cwd: string, cfg: any, gate: 'design' | 'pr', o: { feedback?: string; resume?: boolean; force?: boolean }): Promise<Approved> {
   const rs = bindRun(cwd), steps: string[] = [], dir = join(cwd, cfg.design_dir);
   if (gate === 'pr' && rs.handoff === 'pr') return { ok: false, steps, error: 'this run is a review-ready handoff: approve pr is refused, including with --force. Merge on GitHub, or run: daylight reject pr --feedback "..."' };
   const holder = liveRunLock(cwd);
@@ -63,6 +73,7 @@ export async function approve(cwd: string, cfg: any, gate: 'design' | 'pr', o: {
   const sat = prSatisfied(cwd, cfg, tier, head);
   if (!sat.ok) return { ok: false, steps, error: 'Gate 2 not satisfied: ' + sat.missing.join('; ') };
   steps.push('satisfied: ' + tier + ' tier');
+  if (git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim() !== base) git(cwd, ['checkout', '-q', base]); // a remote merge fast-forwards the checked-out base
   if (git(cwd, ['merge-base', '--is-ancestor', head, base]).status === 0) steps.push('merge: already on ' + base);
   else {
     const remote = git(cwd, ['remote']).stdout.trim() !== '';
@@ -70,9 +81,16 @@ export async function approve(cwd: string, cfg: any, gate: 'design' | 'pr', o: {
     if (m.error) return { ok: false, steps, error: m.error };
     steps.push('merge: ' + head.slice(0, 7) + ' into ' + base);
   }
-  if (git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim() !== base) git(cwd, ['checkout', '-q', base]);
   if (readEvents(auditFile(cwd)).some((e) => e.kind === 'x_deploy_result' && e.ok === true && e.head === head)) steps.push('deploy: already deployed ' + head.slice(0, 7));
-  else {
+  else if (cfg.deploy.target === 'remote') { // cloud: the deploy workflow deploys the merge commit; never a local docker deploy
+    const { waitForDeploy } = await import('./remotedeploy.ts');
+    const sha = git(cwd, ['rev-parse', '--verify', 'origin/' + base]).stdout.trim();
+    if (!sha) return { ok: false, steps, error: 'merged, but origin/' + base + ' could not be read to find the merge commit' };
+    const d = await waitForDeploy(cwd, cfg, sha);
+    append(auditFile(cwd), { kind: 'x_deploy_result', phase: 'deploy', ok: d.ok, head, sha, url: d.url, out: d.msg.slice(-300) });
+    if (!d.ok) return { ok: false, steps, error: 'deploy failed: ' + d.msg + (d.log ? '\n' + d.log : '') };
+    steps.push('deploy: ' + d.url);
+  } else {
     const { deploy } = await import('./deploy.ts');
     const d = await deploy(cwd, cfg, head);
     append(auditFile(cwd), { kind: 'x_deploy_result', phase: 'deploy', ok: d.ok, head, out: d.msg.slice(-300) });

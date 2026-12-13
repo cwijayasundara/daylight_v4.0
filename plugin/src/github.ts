@@ -13,6 +13,7 @@ export interface GitHub {
   checkRollup(branch: string): R<{ headSha: string; rollup: any[] }>; // rollup in GraphQL statusCheckRollup shape
   runsForCommit(sha: string): R<RunInfo[]>;
   failedLog(runId: string): R<string>; // raw text; the caller trims
+  jobLogs(runId: string): R<string>; // every job's log, raw text
   issue(url: string): R<{ title: string; body: string; number: number; url: string }>;
 }
 
@@ -37,6 +38,7 @@ export function cliGitHub(cwd: string): GitHub {
     checkRollup: (branch) => call(['pr', 'view', branch, '--json', 'headRefOid,statusCheckRollup'], (out) => { const p = JSON.parse(out); return { headSha: p?.headRefOid, rollup: p?.statusCheckRollup ?? [] }; }),
     runsForCommit: (sha) => call(['run', 'list', '--commit', sha, '--json', 'status,conclusion,name,url'], (out) => list(out).map((x) => ({ id: String(x.url ?? '').match(/\/runs\/(\d+)/)?.[1] ?? '', name: x.name, status: x.status, conclusion: x.conclusion ?? null, url: x.url })), 'gh did not print a JSON list'),
     failedLog: (runId) => call(['run', 'view', runId, '--log-failed'], (out) => out),
+    jobLogs: (runId) => call(['run', 'view', runId, '--log'], (out) => out),
     issue: (url) => call(['issue', 'view', url, '--json', 'title,body,number,url'], (out) => JSON.parse(out)),
   };
 }
@@ -75,6 +77,18 @@ export function restGitHub(cwd: string, repo?: string): GitHub {
     if (!f.ok) return f;
     return f.value ? fn(slug!, f.value) : fail('no pull request for branch ' + branch);
   };
+  /** The concatenated logs of the run's jobs that `keep` selects. */
+  const logs = (runId: string, keep: (job: any) => boolean): R<string> => needRepo((s) => {
+    const jobs = api([`repos/${s}/actions/runs/${runId}/jobs`], (out) => (JSON.parse(out).jobs as any[]).filter(keep).map((j) => j.id));
+    if (!jobs.ok) return jobs;
+    let log = '';
+    for (const id of jobs.value) {
+      const l = api([`repos/${s}/actions/jobs/${id}/logs`], (out) => out);
+      if (!l.ok) return l;
+      log += l.value;
+    }
+    return ok(log);
+  });
   return {
     findPr,
     createPr: (o) => needRepo((s) => api(['--method', 'POST', `repos/${s}/pulls`, '-f', 'title=' + o.title, '-f', 'head=' + o.head, '-f', 'base=' + o.base, '-F', 'body=@' + o.bodyFile], (out) => ({ url: JSON.parse(out).html_url }))),
@@ -87,17 +101,8 @@ export function restGitHub(cwd: string, repo?: string): GitHub {
       return sts.ok ? ok({ headSha: p.headSha, rollup: [...runs.value, ...sts.value] }) : sts;
     }),
     runsForCommit: (sha) => needRepo((s) => api([`repos/${s}/actions/runs?head_sha=${sha}&per_page=100`], (out) => (JSON.parse(out).workflow_runs as any[]).map((x) => ({ id: String(x.id), name: x.name, status: x.status, conclusion: x.conclusion ?? null, url: x.html_url, path: x.path, headBranch: x.head_branch })))),
-    failedLog: (runId) => needRepo((s) => {
-      const jobs = api([`repos/${s}/actions/runs/${runId}/jobs`], (out) => (JSON.parse(out).jobs as any[]).filter((j) => j.conclusion === 'failure').map((j) => j.id));
-      if (!jobs.ok) return jobs;
-      let log = '';
-      for (const id of jobs.value) {
-        const l = api([`repos/${s}/actions/jobs/${id}/logs`], (out) => out);
-        if (!l.ok) return l;
-        log += l.value;
-      }
-      return ok(log);
-    }),
+    failedLog: (runId) => logs(runId, (j) => j.conclusion === 'failure'),
+    jobLogs: (runId) => logs(runId, () => true),
     issue: (url) => {
       const m = url.match(/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)/);
       return m ? api([`repos/${m[1]}/issues/${m[2]}`], (out) => { const i = JSON.parse(out); return { title: i.title, body: i.body ?? '', number: i.number, url: i.html_url }; }) : fail('not a GitHub issue URL: ' + url);

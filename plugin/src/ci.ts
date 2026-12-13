@@ -121,6 +121,8 @@ export async function waitForChecks(cwd: string, branch: string, head: string, c
   }
 }
 
+/** The last LOG_LINES lines of a log, at most LOG_CHARS. */
+export const logTail = (log: string) => log.trimEnd().split('\n').slice(-LOG_LINES).join('\n').slice(-LOG_CHARS);
 /** The tail of each failed Actions run; checks from elsewhere have no log to fetch, so name and URL only. */
 export function failureLog(cwd: string, failed: Check[]): string {
   const seen = new Set<string>(), gh = github(cwd);
@@ -130,6 +132,6 @@ export function failureLog(cwd: string, failed: Check[]): string {
     seen.add(id);
     const r = gh.failedLog(id);
     if (!r.ok) return title;
-    return title + '\n' + r.value.trimEnd().split('\n').slice(-LOG_LINES).join('\n').slice(-LOG_CHARS);
+    return title + '\n' + logTail(r.value);
   }).join('\n');
 }
