@@ -43,6 +43,7 @@ export function cliGitHub(cwd: string): GitHub {
 
 /** The transport for a runtime; omitted means the configured one. Cloud has no REST transport yet, so it uses the gh CLI until one is added. */
 export function github(cwd: string, runtime?: 'local' | 'cloud'): GitHub {
-  const rt = runtime ?? resolveConfig(cwd).runtime ?? 'local';
+  let rt = runtime;
+  if (!rt) { try { rt = resolveConfig(cwd).runtime ?? 'local'; } catch { rt = 'local'; } } // an unreadable config must not break a transport lookup
   return rt === 'cloud' ? cliGitHub(cwd) : cliGitHub(cwd);
 }

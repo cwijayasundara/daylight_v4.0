@@ -55,6 +55,13 @@ test('cliGitHub returns the stderr of a failing gh, and an error for output that
   }
 }));
 
+test('github(cwd) with an invalid daylight.yaml falls back to the local transport without throwing', () => {
+  const d = tmp(); put(d, 'daylight.yaml', 'runtime: [unclosed\n  : bad');
+  assert.equal(typeof github(d).findPr, 'function');
+  put(d, 'daylight.yaml', 'runtime: nonsense\n');
+  assert.equal(typeof github(d).findPr, 'function');
+});
+
 test('github(cwd, runtime) returns a transport for both runtimes', () => {
   for (const rt of ['local', 'cloud', undefined] as const) assert.equal(typeof github(tmp(), rt).findPr, 'function');
 });
