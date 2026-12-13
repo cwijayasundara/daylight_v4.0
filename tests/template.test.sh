@@ -89,6 +89,42 @@ printf 'deploy:\n  target: remote\n  smoke_command: "exit 3"\n' > "$d3/daylight.
 if ( cd "$d3" && BASE_URL=u bash -c "$smoke" ) >/dev/null 2>&1; then bad "a failing smoke command fails the step"; else ok "a failing smoke command fails the step"; fi
 if grep -qE "^\s+if: steps\.smoke_cfg" "$f"; then bad "smoke is never skipped silently"; else ok "smoke is never skipped silently"; fi
 
+# the smoke step runs with the app's own toolchain and dependencies (the runner is bare otherwise)
+check "setup-node 24 only when package.json exists" python3 -I - "$f" <<'PY'
+import re, sys
+t = open(sys.argv[1]).read()
+m = re.search(r"- uses: actions/setup-node@[0-9a-f]{40} # v\S+\n\s+if: hashFiles\('package.json'\) != ''\n\s+with:\n\s+node-version: 24\n", t)
+assert m, "setup-node step"
+PY
+check "setup-uv only when pyproject.toml exists" python3 -I - "$f" <<'PY'
+import re, sys
+t = open(sys.argv[1]).read()
+assert re.search(r"- uses: astral-sh/setup-uv@[0-9a-f]{40} # v\S+\n\s+if: hashFiles\('pyproject.toml'\) != ''\n", t), "setup-uv step"
+PY
+check "dependencies are installed before the smoke step" python3 -I - "$f" <<'PY'
+import sys
+t = open(sys.argv[1]).read()
+i, s = t.find("name: install app dependencies"), t.find("name: smoke")
+assert 0 <= i < s, (i, s)
+PY
+deps="$(yget deploy 'install app dependencies')"
+stubs="$(mktemp -d)"
+for tool in npm uv; do printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n' "$tool" > "$stubs/$tool"; chmod +x "$stubs/$tool"; done
+runDeps() { ( cd "$1" && CALLS="$1/calls" GITHUB_PATH="$1/path" PATH="$stubs:$PATH" bash -c "$deps" ) >/dev/null 2>&1; }
+d="$(mktemp -d)"; echo '{}' > "$d/package.json"; echo '{}' > "$d/package-lock.json"
+if runDeps "$d"; then check "ts with lockfile: npm ci" grep -qx 'npm ci' "$d/calls"; else bad "ts with lockfile: deps step exits 0"; fi
+d="$(mktemp -d)"; echo '{}' > "$d/package.json"
+if runDeps "$d"; then check "ts without lockfile: npm install" grep -qx 'npm install' "$d/calls"; else bad "ts without lockfile: deps step exits 0"; fi
+d="$(mktemp -d)"; : > "$d/pyproject.toml"
+if runDeps "$d"; then
+  check "python: uv sync" grep -qx 'uv sync' "$d/calls"
+  check "python: .venv/bin added to PATH for the smoke step" grep -qx "$d/.venv/bin" "$d/path"
+else bad "python: deps step exits 0"; fi
+d="$(mktemp -d)"; : > "$d/Cargo.toml"
+if runDeps "$d"; then
+  if [ -s "$d/calls" ]; then bad "rust: nothing extra installed"; else ok "rust: nothing extra installed"; fi
+else bad "rust: deps step exits 0"; fi
+
 n_uses="$(grep -cE '^\s*-?\s*uses:' "$f" || true)"
 n_pinned="$(grep -cE '^\s*-?\s*uses: [A-Za-z0-9_./-]+@[0-9a-f]{40} +# v[0-9]+\.[0-9]+\.[0-9]+$' "$f" || true)"
 if [ "$n_uses" -gt 0 ] && [ "$n_uses" = "$n_pinned" ]; then ok "every uses: pinned to 40-char SHA ($n_uses)"; else bad "every uses: pinned to 40-char SHA ($n_pinned/$n_uses)"; fi

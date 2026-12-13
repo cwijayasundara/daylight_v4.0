@@ -60,6 +60,25 @@ jobs:
           image: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT }}/${{ vars.GCP_AR_REPO }}/${{ github.event.repository.name }}:${{ github.sha }}
           flags: --allow-unauthenticated
 
+      # The live smoke test runs the app's own smoke command: give it the app's toolchain and dependencies.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: hashFiles('package.json') != ''
+        with:
+          node-version: 24
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: hashFiles('pyproject.toml') != ''
+
+      - name: install app dependencies
+        run: |
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          fi
+          if [ -f pyproject.toml ]; then
+            uv sync
+            echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: smoke
         env:
           BASE_URL: ${{ steps.deploy.outputs.url }}
