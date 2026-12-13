@@ -1,5 +1,6 @@
 {
   "design_dir": "docs/design",
+  "runtime": "local",
   "fast_path": true,
   "docs": {
     "required": true
@@ -66,7 +67,12 @@
     "mode": "service",
     "compose_file": "docker-compose.yml",
     "health_timeout_s": 120,
-    "smoke_command": "npm run smoke"
+    "smoke_command": "npm run smoke",
+    "remote": {
+      "workflow": "deploy-cloudrun.yml",
+      "timeout_s": 1200,
+      "url_output": "log-line"
+    }
   },
   "wiki": {
     "enabled": true,

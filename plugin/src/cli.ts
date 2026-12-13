@@ -20,7 +20,7 @@ if (cmd === 'config') {
   console.log(flag('resolved') ? JSON.stringify(config, null, 2) : 'ok');
 } else if (cmd === 'doctor') {
   const r = doctor(process.cwd());
-  console.log(flag('json') ? JSON.stringify(r) : 'Code Mode: ' + r.codeMode + (r.instruction ? '\n' + r.instruction : '') + (r.workflowScope === false ? '\n' + scopeInstruction : ''));
+  console.log(flag('json') ? JSON.stringify(r) : 'Code Mode: ' + r.codeMode + (r.instruction ? '\n' + r.instruction : '') + (r.workflowScope === false ? '\n' + scopeInstruction : '') + (r.warning ? '\n' + r.warning : ''));
 } else if (cmd === 'ledger') {
   const root = opt('root') ?? PLUGIN;
   const c = check(root, opt('budget') ? Number(opt('budget')) : undefined);

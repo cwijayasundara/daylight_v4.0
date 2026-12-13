@@ -276,7 +276,10 @@
         },
         "required_checks": {
           "type": "array",
-          "items": { "type": "string", "minLength": 1 },
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
           "description": "Check names that must each succeed on the PR head for a review-ready handoff (default none). Skipped, neutral, pending, missing or any non-success duplicate-named check fails it. Required checks must have no path filters"
         },
         "timeout_s": {
@@ -449,7 +452,8 @@
         "target": {
           "enum": [
             "local",
-            "test"
+            "test",
+            "remote"
           ]
         },
         "mode": {
@@ -470,6 +474,24 @@
         },
         "health_command": {
           "type": "string"
+        },
+        "remote": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "workflow": {
+              "type": "string"
+            },
+            "timeout_s": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "url_output": {
+              "enum": [
+                "log-line"
+              ]
+            }
+          }
         }
       }
     },
@@ -587,6 +609,34 @@
           "items": {
             "type": "string"
           }
+        }
+      }
+    },
+    "runtime": {
+      "enum": [
+        "local",
+        "cloud"
+      ],
+      "description": "local runs on this machine; cloud runs in Claude Code on the web and deploys through a GitHub workflow"
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "remote": {
+          "type": "string",
+          "description": "private git remote that receives run state in cloud runtime"
+        }
+      }
+    },
+    "github": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[^/\\s]+/[^/\\s]+$",
+          "description": "owner/name of the app repo"
         }
       }
     }

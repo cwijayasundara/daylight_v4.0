@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { parse } from 'yaml';
 import { git } from './worktree.ts';
 
 /** Host ports published by a compose file ("8080:80", "127.0.0.1:5432:5432"; a bare container port publishes nothing fixed). */
@@ -11,12 +12,23 @@ export function composePorts(yaml: string): number[] {
 }
 const free = (port: number) => new Promise<boolean>((res) => { const s = createServer(); s.once('error', () => res(false)); s.listen(port, '0.0.0.0', () => s.close(() => res(true))); });
 
+/** Cloud runtime rules: remote deploy, service mode, an explicit run id, one compose service (a missing compose file is created later by delivery). */
+export function cloudPreflight(cwd: string, cfg: any, env: NodeJS.ProcessEnv = process.env): string[] {
+  const errs: string[] = [];
+  if (!env.DAYLIGHT_RUN) errs.push('runtime cloud needs DAYLIGHT_RUN set explicitly: a fresh VM cannot derive the run id to resume');
+  if (cfg.deploy?.target !== 'remote') errs.push('runtime cloud: deploy.target must be remote (got ' + cfg.deploy?.target + ')');
+  if (cfg.deploy?.mode === 'job') errs.push('runtime cloud: deploy.mode job is not supported, use service');
+  const cf = join(cwd, cfg.deploy?.compose_file ?? 'docker-compose.yml');
+  if (existsSync(cf)) { const n = Object.keys(parse(readFileSync(cf, 'utf8'))?.services ?? {}).length; if (n !== 1) errs.push('runtime cloud: compose file must define exactly one service (found ' + n + ')'); }
+  return errs;
+}
+
 export async function preflight(cwd: string, cfg: any, o: { base: string; title?: string; docker?: string; runSensors: (cwd: string) => { ok: boolean; messages: string } }): Promise<string[]> {
   const errs: string[] = [];
   const s = o.runSensors(cwd);
   const emptyPytest = !s.ok && /exit 5.*no tests ran|collected 0 items/i.test(s.messages) && !/failed\b/i.test(s.messages.replace(/tests failed \(exit 5\)/i, ''));
   if (!s.ok && !emptyPytest) errs.push('baseline is red before any change (' + s.messages.slice(0, 300) + '): every task would fail on pre-existing problems; fix the baseline first');
-  if (cfg.deploy?.target === 'local') {
+  if (cfg.deploy?.target === 'local' || cfg.deploy?.target === 'remote') {
     const d = spawnSync(o.docker ?? process.env.DAYLIGHT_DOCKER ?? 'docker', ['info'], { cwd, encoding: 'utf8' });
     if (d.status !== 0) errs.push('docker is not available (docker info failed): start Docker before running, deploy needs it');
     const cf = join(cwd, cfg.deploy.compose_file ?? 'docker-compose.yml');
@@ -34,5 +46,6 @@ export async function preflight(cwd: string, cfg: any, o: { base: string; title?
     const remote = 'origin/' + o.base;
     if (git(cwd, ['rev-parse', '--verify', '-q', remote]).status === 0 && git(cwd, ['merge-base', '--is-ancestor', remote, o.base]).status !== 0) errs.push('base ' + o.base + ' is behind ' + remote + ': pull before running so the PR does not conflict');
   }
+  if (cfg.runtime === 'cloud') errs.push(...cloudPreflight(cwd, cfg));
   return errs;
 }
