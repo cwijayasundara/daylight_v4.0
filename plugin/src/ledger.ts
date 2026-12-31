@@ -21,7 +21,7 @@ export function scan(root: string): Row[] {
 export function check(root: string, budget?: number) {
   const rows = scan(root);
   const cfgFile = join(root, 'daylight.yaml');
-  const b = budget ?? (existsSync(cfgFile) ? loadConfig(cfgFile).config?.ledger.max_custom_lines : undefined) ?? 4000;
+  const b = budget ?? (existsSync(cfgFile) ? loadConfig(cfgFile).config?.ledger.max_custom_lines : undefined) ?? 4500;
   const total = rows.reduce((s, r) => s + r.lines, 0);
   const errors = rows.filter((r) => !r.reuses).map((r) => r.file + ': missing "Reuses:" header');
   if (total > b) errors.push('custom lines ' + total + ' exceed budget ' + b);

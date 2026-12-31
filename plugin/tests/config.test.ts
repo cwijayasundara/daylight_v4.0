@@ -31,7 +31,7 @@ test('AC-4 minimal config loads and --resolved prints merged defaults', () => {
   const cfg = JSON.parse(r.out);
   assert.equal(cfg.retries.task, 3);
   assert.equal(cfg.models.generator, 'claude-sonnet-5-5');
-  assert.equal(cfg.models.evaluator, 'claude-opus-5-5');
+  assert.equal(cfg.models.evaluator, 'claude-opus-5-6');
   assert.equal(cfg.gates.design.approver, 'human');
 });
 test('AC-5 schema covers every brief item', () => {

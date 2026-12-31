@@ -83,16 +83,16 @@ test('AC-39 a generator whose tests already pass can declare a logged TDD waiver
   assert.ok(events(d).some((x) => x.kind === 'x_tdd_waiver' && x.task === 't1' && /already implemented/.test(x.reason)));
   assert.equal(cli(['tdd', 'check', '--base', 'main', '--branch', 'f', '--task', 't1'], { cwd: d, env: e }).code, 0);
 });
-test('AC-40 generator is Sonnet 5.5 and evaluator Opus 5.5 by default, overridable in daylight.yaml', () => {
-  const { d, stub, log } = repo(1, 'models:\n  evaluator: claude-opus-5-6\n'); plan(d, [T('t1')]);
+test('AC-40 generator is Sonnet 5.5 and evaluator Opus 5.6 by default, overridable in daylight.yaml', () => {
+  const { d, stub, log } = repo(1, 'models:\n  evaluator: claude-opus-5-5\n'); plan(d, [T('t1')]);
   run(d, stub, log, 'pass');
   const c = calls(log);
   assert.match(c.find((x) => x.includes('daylight:generator'))!, /--model claude-sonnet-5-5/);
-  assert.match(c.find((x) => x.includes('daylight:evaluator'))!, /--model claude-opus-5-6/);
+  assert.match(c.find((x) => x.includes('daylight:evaluator'))!, /--model claude-opus-5-5/);
   const ds = events(d).filter((e) => e.kind === 'x_dispatch');
-  assert.deepEqual(ds.map((e) => e.model), ['claude-sonnet-5-5', 'claude-opus-5-6']);
+  assert.deepEqual(ds.map((e) => e.model), ['claude-sonnet-5-5', 'claude-opus-5-5']);
   const fm = (f: string) => readFileSync(join(PLUGIN, 'agents', f), 'utf8');
-  assert.match(fm('generator.md'), /model: claude-sonnet-5-5/); assert.match(fm('evaluator.md'), /model: claude-opus-5-5/);
+  assert.match(fm('generator.md'), /model: claude-sonnet-5-5/); assert.match(fm('evaluator.md'), /model: claude-opus-5-6/);
 });
 test('AC-41 verdict JSON: a fail needs a citation, otherwise it is inconclusive and cannot block', () => {
   const d = tmp(); const n = (o: object) => cli(['verdict', 'normalize', put(d, 'v.json', JSON.stringify(o))], { cwd: d });

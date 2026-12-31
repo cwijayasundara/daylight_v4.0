@@ -6,7 +6,7 @@ Daylight is a local Claude Code plugin that takes a PRD (or GitHub issue / sched
 
 ## Requirements
 - **Node.js 24+** (runs TypeScript directly via type stripping)
-- **Claude Code** (`claude` CLI logged in with `claude-sonnet-5-5` and `claude-opus-5-5`)
+- **Claude Code** (`claude` CLI logged in with `claude-sonnet-5-5`, `claude-opus-5-5` and `claude-opus-5-6` (evaluator))
 - **git** and **Docker** (for local compose deploy & smoke verification)
 - **gh**, logged in, for runs on a repo with a GitHub remote. Pushing workflow files needs the `workflow` token scope (`gh auth refresh -s workflow`)
 - **Supported stacks:** TypeScript, Python 3.14 (`uv` + `pytest`), and Rust (`cargo`)
@@ -15,14 +15,14 @@ Daylight is a local Claude Code plugin that takes a PRD (or GitHub issue / sched
 
 ### 1. Clone and install plugin dependencies (one-time)
 ```bash
-git clone https://github.com/cwijayasundara/daylight-factory.git
-cd daylight-factory/plugin && npm ci
+git clone https://github.com/cwijayasundara/daylight_v4.0.git
+cd daylight_v4.0/plugin && npm ci
 ```
 
 ### 2. Launch Claude Code in your target folder (no marketplace needed)
 ```bash
 cd /path/to/your-target-repo
-claude --plugin-dir /path/to/daylight-factory/plugin
+claude --plugin-dir /path/to/daylight_v4.0/plugin
 ```
 
 ### 3. Brainstorm until aligned, then kick off `/daylight:goal`
@@ -112,16 +112,16 @@ You can also run the factory directly from your terminal (same engine as `/dayli
 
 ```bash
 # 0-gate unattended run
-DAYLIGHT_RUN=run1 node /path/to/daylight-factory/plugin/src/cli.ts run prd.md --agents --summary-out summary.json
+DAYLIGHT_RUN=run1 node /path/to/daylight_v4.0/plugin/src/cli.ts run prd.md --agents --summary-out summary.json
 
 # 2-human-gate run
-DAYLIGHT_RUN=run1 node /path/to/daylight-factory/plugin/src/cli.ts run prd.md --summary-out summary.json
+DAYLIGHT_RUN=run1 node /path/to/daylight_v4.0/plugin/src/cli.ts run prd.md --summary-out summary.json
 
 # Resume an interrupted or escalated run from its last checkpoint
-DAYLIGHT_RUN=run1 node /path/to/daylight-factory/plugin/src/cli.ts run prd.md --agents --resume --summary-out summary.json
+DAYLIGHT_RUN=run1 node /path/to/daylight_v4.0/plugin/src/cli.ts run prd.md --agents --resume --summary-out summary.json
 
 # Frozen-plan run (skip design/plan model calls; test the inner loop cheaply)
-DAYLIGHT_RUN=run1 node /path/to/daylight-factory/plugin/src/cli.ts run prd.md --agents --design-from docs/design --plan-from .daylight/plan.json --stop-after inner
+DAYLIGHT_RUN=run1 node /path/to/daylight_v4.0/plugin/src/cli.ts run prd.md --agents --design-from docs/design --plan-from .daylight/plan.json --stop-after inner
 ```
 
 Use `--base <branch>` to start from a different local branch. Daylight records the base commit and uses it for subsequent checks and resumes. Automatic merge stops if the local base branch moves. To run on a GitHub issue, pass its URL in place of `prd.md`. The issue needs a title and description. When `origin` points to GitHub, the issue must belong to that repository. Resume with the same URL to reuse the saved issue snapshot.

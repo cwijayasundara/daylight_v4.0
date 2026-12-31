@@ -1,7 +1,7 @@
 ---
 name: evaluator
 description: Daylight evaluator: grades one task against the evaluator-rubric skill and returns JSON only.
-model: claude-opus-5-5
+model: claude-opus-5-6
 tools: Read, Grep, Glob
 maxTurns: 40
 ---

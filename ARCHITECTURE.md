@@ -7,7 +7,7 @@ How Daylight is designed and built. For usage see [README.md](README.md); for th
 ## 1. Principles
 1. **Reuse, do not reinvent.** Claude Code supplies subagents, hooks, skills, plugins, headless mode, `/code-review` and `/security-review`; git supplies worktrees; docker compose supplies deploy. Custom code is plumbing only, and every source file starts with a `Reuses:` header enforced by `daylight ledger --check` (see [docs/reuse-ledger.md](docs/reuse-ledger.md)).
 2. **Lights on, not dark.** One append-only, hash-chained event log records every action; one HTML report renders it.
-3. **Generator and evaluator on every task.** Sonnet 5.5 generates; Opus 5.5 grades against an explicit rubric with cited evidence. Computational sensors decide pass/fail; models never overrule them.
+3. **Generator and evaluator on every task.** Sonnet 5.5 generates; Opus 5.6 grades against an explicit rubric with cited evidence. Computational sensors decide pass/fail; models never overrule them.
 4. **Every phase works headless.** Code Mode is an interactive optimisation only; state lives in files, not in the session.
 5. **Judges are out of reach of what they judge.** Config, rubrics and deny-lists come from the base branch; the generator cannot edit them.
 
@@ -115,7 +115,7 @@ sequenceDiagram
   participant W as Task worktree (branch daylight/ID)
   participant G as Generator (Sonnet 5.5)
   participant S as Sensors (scripts)
-  participant E as Evaluator (Opus 5.5)
+  participant E as Evaluator (Opus 5.6)
   participant A as Audit log
   O->>W: git worktree add from the run branch
   loop attempt 1..retries.task+1
