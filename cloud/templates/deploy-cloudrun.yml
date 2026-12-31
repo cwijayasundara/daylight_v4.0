@@ -1,0 +1,96 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  # The baseline push has no Dockerfile yet: skip the deploy job (a skipped job is not a red run).
+  # hashFiles() is not available in a job-level if:, so a small job checks the checkout.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      dockerfile: ${{ steps.dockerfile.outputs.present }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: dockerfile present
+        id: dockerfile
+        run: if [ -f Dockerfile ]; then echo "present=true"; else echo "present=false"; fi >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: check
+    if: needs.check.outputs.dockerfile == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: auth
+        id: auth
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+          token_format: access_token
+
+      - name: registry login
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ vars.GCP_REGION }}-docker.pkg.dev
+          username: oauth2accessToken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: build & push
+        run: |
+          image="${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT }}/${{ vars.GCP_AR_REPO }}/${{ github.event.repository.name }}:${{ github.sha }}"
+          docker build -t "$image" .
+          docker push "$image"
+
+      - name: deploy
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@251330ba9a8a34bfbc1622895f42e1d53fd14522 # v2.7.6
+        with:
+          service: ${{ github.event.repository.name }}
+          region: ${{ vars.GCP_REGION }}
+          image: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT }}/${{ vars.GCP_AR_REPO }}/${{ github.event.repository.name }}:${{ github.sha }}
+          flags: --allow-unauthenticated
+
+      # The live smoke test runs the app's own smoke command: give it the app's toolchain and dependencies.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: hashFiles('package.json') != ''
+        with:
+          node-version: 24
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: hashFiles('pyproject.toml') != ''
+
+      - name: install app dependencies
+        run: |
+          if [ -f package.json ]; then
+            if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          fi
+          if [ -f pyproject.toml ]; then
+            uv sync
+            echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: smoke
+        env:
+          BASE_URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          # deploy.smoke_command, read with a real YAML parser (init nests it under deploy:)
+          cmd="$(python3 -c 'import yaml; d = yaml.safe_load(open("daylight.yaml")) or {}; print((d.get("deploy") or {}).get("smoke_command") or "")' 2>/dev/null \
+            || ruby -ryaml -e 'd = YAML.load_file("daylight.yaml") || {}; puts((d["deploy"] || {})["smoke_command"] || "")')"
+          if [ -z "$cmd" ]; then
+            echo "::error::deploy.smoke_command is not set in daylight.yaml: the live smoke test cannot run" >&2
+            exit 1
+          fi
+          bash -c "$cmd"
+
+      - name: publish url
+        run: echo "DAYLIGHT_URL=${{ steps.deploy.outputs.url }}"
