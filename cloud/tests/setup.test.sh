@@ -41,7 +41,7 @@ run_setup() { # $1 = tmp dir
 t="$(mktemp -d)"; mk "$t" 0
 if out="$(run_setup "$t")"; then ok "setup exits 0 when docker is available"; else bad "setup exits 0 when docker is available"; echo "$out"; fi
 ref="$(tr -d '[:space:]' < "$here/env/DAYLIGHT_REF")"
-check "clones factory into HOME/daylight" grep -qF "git clone https://github.com/cwijayasundara/daylight-factory.git $t/home/daylight" "$t/log"
+check "clones factory into HOME/daylight" grep -qF "git clone https://github.com/cwijayasundara/daylight_v4.0.git $t/home/daylight" "$t/log"
 check "checks out pinned SHA" grep -q "checkout.*$ref" "$t/log"
 check "runs npm ci in plugin/" grep -q '^npm --prefix .*/daylight/plugin ci' "$t/log"
 check "downloads node 24" grep -q '^curl .*nodejs.org/dist/latest-v24' "$t/log"

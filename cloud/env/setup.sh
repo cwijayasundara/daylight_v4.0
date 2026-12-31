@@ -3,7 +3,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_url="https://github.com/cwijayasundara/daylight-factory.git"
+repo_url="https://github.com/cwijayasundara/daylight_v4.0.git"
 ref="$(tr -d '[:space:]' < "$here/DAYLIGHT_REF")"
 dest="$HOME/daylight"
 node_dir="$HOME/.node24"

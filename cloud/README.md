@@ -1,6 +1,6 @@
-# daylight_v3.0
+# cloud/
 
-Wrapper that runs the [Daylight factory](https://github.com/cwijayasundara/daylight-factory) in Claude Code cloud sessions and ships the result to GCP Cloud Run.
+Wrapper that runs the Daylight factory (this repository) in Claude Code cloud sessions and ships the result to GCP Cloud Run.
 
 ## Layout
 
@@ -26,7 +26,7 @@ Wrapper that runs the [Daylight factory](https://github.com/cwijayasundara/dayli
 ## Notes
 
 - **Give the cloud session both repos:** the app repo and the private `<app>-daylight-state` repo. Run state lives in the latter.
-- **`env/DAYLIGHT_REF` pins the factory commit.** After the factory's `cloud-runtime` branch is merged, update `env/DAYLIGHT_REF` to the merge commit and push that commit to the public `daylight-factory` repo, since `env/setup.sh` clones from there.
+- **`env/DAYLIGHT_REF` pins the factory commit.** After a factory change is pushed, update `env/DAYLIGHT_REF` to that commit; `env/setup.sh` clones this repository and checks it out.
 - `bootstrap/new-app.sh` locates the factory at `${DAYLIGHT:-$HOME/daylight}`. It refuses to run when `./<app>` exists and is not empty.
 
 ## Tests
