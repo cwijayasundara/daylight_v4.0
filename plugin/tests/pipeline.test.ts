@@ -166,3 +166,20 @@ test('a GitHub origin rejects an issue from another repository before fetching i
   assert.equal(r.code, 1, r.out + r.err);
   assert.match(r.out, /issue must belong to the target repository/);
 });
+test('resume from inside the run branch keeps the recorded base, so checkpoints survive (base is not main)', () => {
+  const f = fixture();
+  sh(f.d, 'git checkout -q -b build');
+  const a = f.run(['--stop-after', 'plan']); assert.equal(a.res.stage, 'plan', JSON.stringify(a.res) + a.err);
+  sh(f.d, 'git checkout -q daylight/run-e1');
+  const b = f.run(['--resume', '--stop-after', 'plan']); assert.equal(b.res.stage, 'plan', JSON.stringify(b.res) + b.err);
+  assert.equal(f.count('design'), 1, 'design did not run again');
+  assert.ok(!events(f.d, 'e1').some((e) => e.kind === 'x_resume_invalid'), 'checkpoints were not discarded');
+});
+test('a design commit that fails stops the run instead of being ignored', () => {
+  const f = fixture();
+  put(f.d, '.git/hooks/commit-msg', '#!/bin/sh\nif grep -q "design artefacts" "$1"; then echo blocked >&2; exit 1; fi\n');
+  sh(f.d, 'chmod +x .git/hooks/commit-msg');
+  const a = f.run(['--stop-after', 'design']);
+  assert.equal(a.res.ok, false, JSON.stringify(a.res)); assert.equal(a.res.stage, 'design');
+  assert.match(a.res.msg, /could not commit the design artefacts/);
+});

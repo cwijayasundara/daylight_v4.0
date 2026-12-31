@@ -20,7 +20,7 @@
   },
   "models": {
     "generator": "claude-sonnet-5-5",
-    "evaluator": "claude-opus-5-5",
+    "evaluator": "claude-opus-5-6",
     "evaluator_fallback": "claude-sonnet-5-5",
     "judge": "claude-opus-5-5",
     "design": "claude-opus-5-5",
@@ -88,7 +88,7 @@
     ]
   },
   "ledger": {
-    "max_custom_lines": 4000
+    "max_custom_lines": 4500
   },
   "context": {
     "budget_tokens": 12000

@@ -1,10 +1,18 @@
 // Reuses: git worktree. Daylight creates worktrees itself and never combines with claude --worktree (spike 6).
 import { spawnSync } from 'node:child_process';
-import { existsSync, appendFileSync, readFileSync, symlinkSync } from 'node:fs';
+import { existsSync, appendFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { auditFile, readEvents } from './lib/events.ts';
 
 export const git = (cwd: string, args: string[]) => spawnSync('git', ['-c', 'user.name=Daylight', '-c', 'user.email=daylight@local', ...args], { cwd, encoding: 'utf8' });
+const untracked = (cwd: string) => git(cwd, ['ls-files', '--others', '--exclude-standard']).stdout.split('\n').filter(Boolean);
+/** Run fn in the main checkout, then delete the untracked files it created (e.g. the uv.lock a `uv run pytest` sensor writes), which would otherwise block merging a task branch that commits the same file. */
+export function withoutStrays<T>(cwd: string, fn: () => T): T {
+  const before = new Set(untracked(cwd));
+  const r = fn();
+  for (const p of untracked(cwd)) if (!before.has(p)) rmSync(join(cwd, p), { recursive: true, force: true });
+  return r;
+}
 /** git for a network call (push, fetch): no credential prompt, so a missing credential fails fast instead of hanging a headless run. */
 export const gitNet = (cwd: string, args: string[]) => spawnSync('git', ['-c', 'user.name=Daylight', '-c', 'user.email=daylight@local', ...args], { cwd, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
 /** Where this task started in THIS run (its x_task_start base), or '' when this run never started it. */

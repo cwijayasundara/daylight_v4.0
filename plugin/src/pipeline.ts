@@ -26,7 +26,7 @@ import { agentArgs, overBudget, BUDGET_EXIT } from './agent.ts';
 import { runFast } from './sensors.ts';
 import { markDocsTask, DOC_FILES } from './docs.ts';
 import { classify } from './tiers.ts';
-import { git, gitNet } from './worktree.ts';
+import { git, gitNet, withoutStrays } from './worktree.ts';
 import { waitForChecks, failureLog } from './ci.ts';
 import { waitForDeploy, mergedPrSha } from './remotedeploy.ts';
 import { openPrUrl, buildBody } from './pr.ts';
@@ -49,9 +49,13 @@ export const designPrompt = (o: { skill: string; prd: string; dir: string; brown
   ' Read the PRD, docs/wiki/overview.md, .daylight/ingest/conventions.md (when present) and only the modules the PRD names; do not survey the repository broadly.' +
         ' Spec ACs must be a bullet "- **AC-n** [mode] <observable condition>" each, where mode says how it is proven: [test] = an automated test that asserts the behaviour; [run] = proven by building and starting the container (Docker image, compose, health endpoint, smoke script, the server starting on its port); [sensor:<name>] = proven by a sensor (complexity, lint, typecheck, coverage, the existing tests still passing; <name> must be one of sensors.required). Each AC concerns exactly ONE artefact and ONE mode: split an AC that mixes a Dockerfile clause with server behaviour. Cover behaviour, health endpoint (or one-shot run for jobs), Docker deployment and smoke script. architecture.md describes modules and their responsibilities and decisions; it is guidance, not a binding list of files. Architecture needs a System Architecture section (Mermaid diagram), an External Interfaces section when external APIs/schedules exist (with deterministic mock/dry-run smoke behaviour), an ADR (Status/Context/Decision/Consequences), and a table with one row "| NFR-n | mechanism |" per PRD NFR (number the PRD NFRs in order). Then run: node ' + cli + ' design lint --prd ' + o.prd + ' and fix every error until it prints ok.' + (o.feedback ? '\nAddress this reviewer feedback: ' + o.feedback : '');
 
+/** A fix task may touch the default delivery paths plus every planned task's paths, so a project laid out outside src/ can be fixed. */
+export const fixTaskPaths = (tasks: { paths?: string[] }[]): string[] =>
+  [...new Set(['src/', 'tests/', 'scripts/', 'docs/', 'package.json', 'Dockerfile', 'docker-compose.yml', '.dockerignore', ...DOC_FILES, ...tasks.flatMap((t) => t.paths ?? [])])];
+
 /** The planner's instructions; exported so the plan shape rules are testable. */
 export const plannerPrompt = (specPath: string, cli: string, err: string) =>
-  'Read ' + specPath + ' and (if present) .daylight/ingest/conventions.md. Write .daylight/plan.json: {"tasks":[{"id":"t1","title":"..","acs":["AC-1"],"paths":["src/","tests/"],"deps":[],"size":"small|medium|large","risky":false}]}. Rules: every AC in spec.md appears in some task. Shape: ONE behaviour task holding every [test] and [sensor] AC (directory-level paths such as "src/"), unless the spec has more than about 8 [test] ACs; then at most four focused behaviour tasks (~4-6 ACs each so every task finishes well under 5 minutes) that form a dependency graph: a task depends on another only when it needs the code of that task. Tasks with no dependency between them run in parallel, so their non-test paths must be disjoint (name files or subdirectories, not a shared "src/"). Mark a task "manifests": true if it must change dependency manifests or lockfiles (pyproject.toml, uv.lock, package.json ...); two tasks that can run at the same time must never both be marked. Then exactly ONE delivery task, last, holding every [run] AC (paths Dockerfile, docker-compose.yml, .dockerignore, scripts/, package.json), depending on all the other tasks; it is verified by building and running the container, so give it no [test] ACs. At most four behaviour tasks plus one delivery task. A task may edit the files of the tasks it depends on and its own tests, always. Do NOT create a task that only adds tests for behaviour another task implements; every behaviour task writes its own failing-first tests. Do not set "tdd". Then run node ' + cli + ' plan check --spec ' + specPath + ' --plan .daylight/plan.json' + (err ? '\nFix: ' + err : '');
+  'Read ' + specPath + ' and (if present) .daylight/ingest/conventions.md. Write .daylight/plan.json: {"tasks":[{"id":"t1","title":"..","acs":["AC-1"],"paths":["src/","tests/"],"deps":[],"size":"small|medium|large","risky":false}]}. Rules: every AC in spec.md appears in some task. Shape: ONE behaviour task holding every [test] and [sensor] AC (directory-level paths such as "src/"; its paths must cover every file its ACs name, e.g. "scripts/" when a [test] AC covers the smoke script), unless the spec has more than about 8 [test] ACs; then at most four focused behaviour tasks (~4-6 ACs each so every task finishes well under 5 minutes) that form a dependency graph: a task depends on another only when it needs the code of that task. Tasks with no dependency between them run in parallel, so their non-test paths must be disjoint (name files or subdirectories, not a shared "src/"). Mark a task "manifests": true if it must change dependency manifests or lockfiles (pyproject.toml, uv.lock, package.json ...); two tasks that can run at the same time must never both be marked. Then exactly ONE delivery task, last, holding every [run] AC (paths Dockerfile, docker-compose.yml, .dockerignore, scripts/, package.json), depending on all the other tasks; it is verified by building and running the container, so give it no [test] ACs. At most four behaviour tasks plus one delivery task. A task may edit the files of the tasks it depends on and its own tests, always. Do NOT create a task that only adds tests for behaviour another task implements; every behaviour task writes its own failing-first tests. Do not set "tdd". Then run node ' + cli + ' plan check --spec ' + specPath + ' --plan .daylight/plan.json' + (err ? '\nFix: ' + err : '');
 
 type RunOpts = { base: string; baseExplicit?: boolean; agents: boolean; resume?: boolean; stopAfter?: string; designFrom?: string; planFrom?: string; handoff?: 'pr' | 'delivery' };
 /** A live pid in .daylight/run.lock, or null. */
@@ -231,7 +235,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
 
   if (!rs.phases.design) { // ADR-023: environment checks before any model is paid for
     const brown = existsSync(join(cwd, '.daylight/ingest/conventions.md'));
-    const pf = await ph('preflight', () => preflight(cwd, cfg, { base: o.base, title: wi.title, runSensors: (d) => (brown ? (() => { const r = runFast(d, cfg); return { ok: r.ok, messages: r.results.flatMap((x) => x.messages).join(' | ') }; })() : { ok: true, messages: '' }) }));
+    const pf = await ph('preflight', () => preflight(cwd, cfg, { base: o.base, title: wi.title, runSensors: (d) => (brown ? (() => { const r = withoutStrays(d, () => runFast(d, cfg)); return { ok: r.ok, messages: r.results.flatMap((x) => x.messages).join(' | ') }; })() : { ok: true, messages: '' }) }));
     append(f, { kind: 'x_preflight', phase: 'preflight', ok: !pf.length, errors: pf });
     if (pf.length) return stop('preflight', pf.join('\n'));
   }
@@ -265,7 +269,11 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
     return stop('gate1', 'design not approved within the retry cap');
   });
   if ('ok' in design && design.ok === false) return design as Result;
-  if (!designDone) { git(cwd, ['add', '-A', cfg.design_dir, ...(existsSync(join(cwd, 'docs/wiki')) ? ['docs/wiki'] : [])]); git(cwd, ['commit', '-q', '-m', 'daylight: approved design artefacts\n\nDaylight-Run: ' + run]); } // a missing pathspec fails the whole add
+  if (!designDone) { // a missing pathspec fails the whole add, so only existing paths are staged
+    git(cwd, ['add', '-A', cfg.design_dir, ...(existsSync(join(cwd, 'docs/wiki')) ? ['docs/wiki'] : [])]);
+    const c = git(cwd, ['commit', '-q', '-m', 'daylight: approved design artefacts\n\nDaylight-Run: ' + run]);
+    if (c.status !== 0 && !/nothing to commit|nothing added|no changes added/.test(c.stdout + c.stderr)) return stop('design', 'could not commit the design artefacts: ' + (c.stderr || c.stdout).trim());
+  }
   mark('design');
   if (cfg.gates.design.human_required && !humanDesignApproved(cwd, dir)) return stopHuman('gate1', 'a human decision is required for the design gate (gates.design.human_required)', 'design', ['intent.md', 'spec.md', 'architecture.md'].map((n) => join(cfg.design_dir, n)));
   { const s = stopIf('design'); if (s) return s; }
@@ -329,7 +337,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
   const checks = async (candidate: string): Promise<(Result & { final?: boolean }) | null> => {
     const noteFail = (r: Result | null) => { if (r) append(f, { kind: 'x_check', phase: r.stage, stage: r.stage, ok: false, msg: r.msg.slice(0, 400) }); return r; };
     const noteOk = (stage: string) => append(f, { kind: 'x_check', phase: stage, stage, ok: true, head: candidate }); // evidence for the handoff: this stage passed for this head
-    const gate = await ph('sensors', () => { const r = runFast(cwd, cfg, undefined, { docs, cacheRoot: cwd }); return { ok: r.ok, msg: r.results.flatMap((x) => x.messages).join('\n') }; });
+    const gate = await ph('sensors', () => { const r = withoutStrays(cwd, () => runFast(cwd, cfg, undefined, { docs, cacheRoot: cwd })); return { ok: r.ok, msg: r.results.flatMap((x) => x.messages).join('\n') }; });
     if (!gate.ok) return noteFail({ ok: false, stage: 'sensors', msg: gate.msg });
     noteOk('sensors');
     const tr = await ph('trace', () => cmd(['trace', '--spec', join(dir, 'spec.md')])); if (tr.status !== 0) return noteFail({ ok: false, stage: 'trace', msg: tr.stdout });
@@ -377,7 +385,7 @@ async function runPipelineLocked(cwd: string, arg: string, cfg: any, o: RunOpts)
       persist();
     }
     const pre = git(cwd, ['rev-parse', 'HEAD']).stdout.trim();
-    const t = { id, title: 'Address ' + (kind === 'findings' ? 'review findings' : 'failed checks') + ' (round ' + round + ')', acs: [] as string[], paths: ['src/', 'tests/', 'scripts/', 'docs/', 'package.json', 'Dockerfile', 'docker-compose.yml', '.dockerignore', ...DOC_FILES], deps: [] as string[], size: 'medium' as const, tdd: kind === 'findings' ? undefined : false, fix: kind === 'findings', feedback };
+    const t = { id, title: 'Address ' + (kind === 'findings' ? 'review findings' : 'failed checks') + ' (round ' + round + ')', acs: [] as string[], paths: fixTaskPaths(tasks), deps: [] as string[], size: 'medium' as const, tdd: kind === 'findings' ? undefined : false, fix: kind === 'findings', feedback };
     const s = await ph('fix', () => runInner(cwd, [t], cfg, { spec: join(dir, 'spec.md'), integrate: true, phase: 'fix', resume: resumed, sensors: (wt) => sense(wt, docs) }));
     if (s[t.id] !== 'passed') return { stage: 'fix', msg: 'fix task not passed' };
     // every passed fix lands code: both reviews read its diff (new blocking findings reach Gate 2 through the per-fix review files)
