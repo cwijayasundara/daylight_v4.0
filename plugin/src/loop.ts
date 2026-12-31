@@ -4,6 +4,7 @@ import { writeFileSync, mkdirSync, existsSync, readFileSync, rmSync } from 'node
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { git, addWorktree } from './worktree.ts';
+import { testsWeakened } from './testguard.ts';
 import { normalize } from './verdict.ts';
 import { extractJson } from './lib/json.ts';
 import { generatorContext } from './context.ts';
@@ -88,6 +89,8 @@ export async function runTask(cwd: string, t: Task, cfg: any, opts: Opts = {}): 
       const wh = propertyWeakened(changed, cfg.guard?.property_globs ?? []);
       if (wh) { append(file, { kind: 'x_property_weakened', phase, task: t.id, attempt: n, file: wh }); computational.push('attempt ' + n + ' modified protected property evidence (' + wh + '): the fixing agent may not weaken what grades it (ADR-026) — restore the property files and fix src instead'); }
     }
+    const weakened = testsWeakened(wt.path, wt.base, 'HEAD'); // a task may edit any test file, so deleting or skipping one must not pass
+    if (weakened.length) { append(file, { kind: 'x_tests_weakened', phase, task: t.id, attempt: n, messages: weakened }); computational.push(...weakened); }
     if (mode !== 'run' && !diff.trim()) computational.push('the attempt changed nothing relative to the task start: there is nothing to evaluate (behaviour already present, or the task has no work)');
     if (tdd && diff.trim()) { // TDD by evidence: the new tests must fail on the base tree (commit order is irrelevant)
       const rb = redAtBase(cwd, wt.base, wt.branch, cfg.sensors.commands.tests ?? 'npm test', { filesCmd: cfg.sensors.commands.test_files, ...(t.fix ? { tag: /FIX[-_][0-9a-f]{8}|AC-\d+/ } : {}) }); append(file, { kind: 'x_red_at_base', phase, task: t.id, attempt: n, ok: rb.ok, outcome: rb.kind, msg: rb.msg, tags: rb.tags ?? [] });
