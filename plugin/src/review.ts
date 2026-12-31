@@ -40,7 +40,7 @@ export function capture(cwd: string, kind: 'code-review' | 'security-review', le
 }
 /** An explicit diff range gets a JSON findings prompt. Standalone captures can use the Claude review commands. */
 export function reviewPrompt(kind: 'code-review' | 'security-review', level: string, target: string, range: string, hasOrigin: boolean, full = false): string {
-  return range ? (full ? 'Review the complete candidate in ' : 'Review the changes in ') + '`git diff ' + range + '` for ' + (kind === 'security-review' ? 'security vulnerabilities' : 'correctness bugs') + '. Return a JSON array of {"file","line","summary","severity","repro"}, or [] only if you completed the review and found no issues. If the review cannot be completed, say what blocked it.'
+  return range ? (full ? 'Review the complete candidate in ' : 'Review the changes in ') + '`git diff ' + range + '` for ' + (kind === 'security-review' ? 'security vulnerabilities' : 'correctness bugs') + '. Return a JSON array of {"file","line","summary","severity","repro"}, or [] only if you completed the review and found no issues. Reply with only the array, with no text before or after it. If the review cannot be completed, say what blocked it.'
     : kind === 'code-review' ? ('/code-review ' + level + ' ' + target).trim()
     : hasOrigin ? '/security-review'
     : 'Perform a thorough security review of the changes on this branch compared to its base commit (inspect `git diff` against the base branch). Report any security vulnerabilities as a JSON array of {"file","line","summary","repro"} or [] if none.';
@@ -62,11 +62,26 @@ export function reviewFindings(text: string, allowCleanProse = true): any[] | un
   if (start < 0) return undefined;
   const prefix = output.slice(0, start).trim();
   try {
-    const findings = JSON.parse(output.slice(start));
+    const end = arrayEnd(output, start), rest = output.slice(end).trim().replace(/^```/, '').trim();
+    const findings = JSON.parse(output.slice(start, end));
+    // notes may follow real findings; after an empty list they may say the review did not happen, and a second list would be dropped
+    if (rest && (!findings.length || rest.includes('"summary"'))) return undefined;
     if (!Array.isArray(findings) || !findings.every((f) => f && typeof f.summary === 'string' && f.summary.trim())) return undefined;
     if (!findings.length && !/^(?:(?:result|done):\s*)?(?:```(?:json)?)?$/i.test(prefix)) return undefined;
     return findings;
   } catch { return undefined; }
+}
+/** The index just past the bracket that closes the array opening at start; brackets inside JSON strings do not count. */
+function arrayEnd(text: string, start: number): number {
+  let depth = 0, inString = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inString) { if (c === '\\') i++; else if (c === '"') inString = false; }
+    else if (c === '"') inString = true;
+    else if (c === '[' || c === '{') depth++;
+    else if ((c === ']' || c === '}') && !--depth) return i + 1;
+  }
+  return text.length;
 }
 export const parseFindings = (text: string): any[] => reviewFindings(text) ?? [];
 /** Severities that block Gate 2 without a repro: the finding goes to a capped fix round, and after the cap the run stops for a human. */

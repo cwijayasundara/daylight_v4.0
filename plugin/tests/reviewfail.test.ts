@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmp, put, cli, events } from './helpers.ts';
 import { fixture } from './pipelinelib.ts';
 import { readLedger } from '../src/reviewledger.ts';
-import { reviewProblem, reviewPrompt } from '../src/review.ts';
+import { reviewProblem, reviewPrompt, reviewFindings } from '../src/review.ts';
 
 test('a failed review capture exits 1, keeps the raw output aside and drops the stale artefact', () => {
   const outputs = {
@@ -85,4 +85,18 @@ test('reviewProblem: the JSON-array prompts (fix range, security fallback) need 
   assert.equal(reviewProblem('Result: [] ', fallback), undefined);
   assert.equal(reviewProblem('No findings.', '/security-review'), undefined);
   assert.match(reviewProblem('Unknown skill: security-review', '/security-review') ?? '', /unknown/i);
+});
+
+test('notes after a non-empty findings array do not discard the findings (first live local run)', () => {
+  const list = '[\n  {"file":"src/app.py","line":99,"summary":"one idle client blocks the server [see ADR-1]","severity":"high"}\n]';
+  const note = '\n\nThe review is complete: I covered all 16 files. Left out: `GET http://[/health` raises.';
+  for (const reply of ['```json\n' + list + '\n```' + note, list + note]) assert.equal(reviewFindings(reply)?.[0]?.line, 99, reply);
+});
+test('notes after an empty array, or a second findings list, still give no verdict', () => {
+  assert.equal(reviewFindings('```json\n[]\n```\n\nI could not read the diff.'), undefined);
+  const one = '```json\n[{"file":"a","line":1,"summary":"x"}]\n```';
+  assert.equal(reviewFindings(one + '\n\nAlso:\n' + one), undefined);
+});
+test('the range review asks for the array alone', () => {
+  assert.match(reviewPrompt('code-review', 'medium', '', 'a...b', true), /only the array, with no text before or after it/);
 });
